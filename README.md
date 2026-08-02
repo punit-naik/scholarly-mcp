@@ -66,7 +66,7 @@ To ensure the server is fast, cheap, and lightweight for LLM clients, we adhere 
 
 ## Prerequisites
 
-- **Java JDK** (version 11 or higher recommended)
+- **Java JDK** (version 21 or higher required)
 - **Leiningen** (Clojure build tool)
 
 ---
