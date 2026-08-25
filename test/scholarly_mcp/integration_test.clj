@@ -32,6 +32,17 @@
     port))
 
 
+(defn read-jsonrpc-line
+  "Read lines until the server emits a JSON-RPC payload, skipping Leiningen noise."
+  [^BufferedReader reader]
+  (loop []
+    (when-let [line (.readLine reader)]
+      (if (or (string/starts-with? line "{")
+              (string/starts-with? line "["))
+        line
+        (recur)))))
+
+
 (deftest stdio-integration-test
   (testing "Starts MCP server process and verifies JSON-RPC initialize and tools/list protocol exchange"
     (let [;; Start the server using 'lein run'
@@ -52,7 +63,7 @@
           (.flush writer)
 
           ;; Read response line
-          (let [res-str (.readLine reader)
+          (let [res-str (read-jsonrpc-line reader)
                 res (json/parse-string res-str true)]
             (is (= "2.0" (:jsonrpc res)))
             (is (= 1 (:id res)))
@@ -70,7 +81,7 @@
           (.flush writer)
 
           ;; Read response line
-          (let [res-str (.readLine reader)
+          (let [res-str (read-jsonrpc-line reader)
                 res (json/parse-string res-str true)
                 tools (get-in res [:result :tools])
                 tool-names (set (map :name tools))]
@@ -95,7 +106,7 @@
           (.flush writer)
 
           ;; Read response line
-          (let [res-str (.readLine reader)
+          (let [res-str (read-jsonrpc-line reader)
                 res (json/parse-string res-str true)
                 content (get-in res [:result :content])
                 text (get-in (first content) [:text])]

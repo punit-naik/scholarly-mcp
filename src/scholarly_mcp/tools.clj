@@ -82,6 +82,12 @@
          "\n---\n")))
 
 
+(defn tool-error-result
+  "Construct an MCP tool result that explicitly marks the tool call as failed."
+  [message]
+  (eg/make-call-tool-result [(eg/make-text-content message)] :error? true))
+
+
 ;; ==========================================
 ;; MCP Tool: search_papers
 ;; ==========================================
@@ -113,7 +119,7 @@
         (eg/make-call-tool-result [(eg/make-text-content report)])))
     (catch Exception e
       (log/error e "Error in search-papers tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error searching papers: " (.getMessage e)))]))))
+      (tool-error-result (str "Error searching papers: " (.getMessage e))))))
 
 
 ;; ==========================================
@@ -152,7 +158,7 @@
         (eg/make-call-tool-result [(eg/make-text-content report)])))
     (catch Exception e
       (log/error e "Error in get-citations tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error fetching citations: " (.getMessage e)))]))))
+      (tool-error-result (str "Error fetching citations: " (.getMessage e))))))
 
 
 ;; ==========================================
@@ -187,7 +193,7 @@
             (eg/make-call-tool-result [(eg/make-text-content (str "Could not find paper with DOI " doi " in the OpenAlex database."))])))))
     (catch Exception e
       (log/error e "Error in retrieve-full-text tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error retrieving full text: " (.getMessage e)))]))))
+      (tool-error-result (str "Error retrieving full text: " (.getMessage e))))))
 
 
 ;; ==========================================
@@ -230,7 +236,7 @@
             (eg/make-call-tool-result [(eg/make-text-content "None of the provided DOIs could be resolved in OpenAlex.")])))))
     (catch Exception e
       (log/error e "Error in compare-papers tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error comparing papers: " (.getMessage e)))]))))
+      (tool-error-result (str "Error comparing papers: " (.getMessage e))))))
 
 
 ;; ==========================================
@@ -267,7 +273,7 @@
                                                               review-body))])))
     (catch Exception e
       (log/error e "Error in build-literature-review tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error building literature review: " (.getMessage e)))]))))
+      (tool-error-result (str "Error building literature review: " (.getMessage e))))))
 
 
 ;; ==========================================
@@ -297,7 +303,7 @@
         (eg/make-call-tool-result [(eg/make-text-content report)])))
     (catch Exception e
       (log/error e "Error in export-citations tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error exporting citations: " (.getMessage e)))]))))
+      (tool-error-result (str "Error exporting citations: " (.getMessage e))))))
 
 
 (defn extract-keywords
@@ -362,7 +368,7 @@
         (eg/make-call-tool-result [(eg/make-text-content report)])))
     (catch Exception e
       (log/error e "Error in find-nature-papers-by-abstract tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error searching Nature papers: " (.getMessage e)))]))))
+      (tool-error-result (str "Error searching Nature papers: " (.getMessage e))))))
 
 
 ;; ==========================================
@@ -500,4 +506,4 @@
             (eg/make-call-tool-result [(eg/make-text-content summary-report)])))))
     (catch Exception e
       (log/error e "Error in summarize-paper tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error summarizing paper: " (.getMessage e)))]))))
+      (tool-error-result (str "Error summarizing paper: " (.getMessage e))))))
