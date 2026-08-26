@@ -4,6 +4,7 @@
     [clj-http.client :as http]
     [clojure.string :as string]
     [clojure.tools.logging :as log]
+    [plumcp.core.api.entity-support :as es]
     [plumcp.core.api.entity-gen :as eg]
     [plumcp.core.api.mcp-runtime :as mr]
     [plumcp.core.api.mcp-server :as ms]
@@ -113,7 +114,7 @@
         (eg/make-call-tool-result [(eg/make-text-content report)])))
     (catch Exception e
       (log/error e "Error in search-papers tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error searching papers: " (.getMessage e)))]))))
+      (es/make-text-tool-result-error (str "Error searching papers: " (.getMessage e))))))
 
 
 ;; ==========================================
@@ -152,7 +153,7 @@
         (eg/make-call-tool-result [(eg/make-text-content report)])))
     (catch Exception e
       (log/error e "Error in get-citations tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error fetching citations: " (.getMessage e)))]))))
+      (es/make-text-tool-result-error (str "Error fetching citations: " (.getMessage e))))))
 
 
 ;; ==========================================
@@ -187,7 +188,7 @@
             (eg/make-call-tool-result [(eg/make-text-content (str "Could not find paper with DOI " doi " in the OpenAlex database."))])))))
     (catch Exception e
       (log/error e "Error in retrieve-full-text tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error retrieving full text: " (.getMessage e)))]))))
+      (es/make-text-tool-result-error (str "Error retrieving full text: " (.getMessage e))))))
 
 
 ;; ==========================================
@@ -230,7 +231,7 @@
             (eg/make-call-tool-result [(eg/make-text-content "None of the provided DOIs could be resolved in OpenAlex.")])))))
     (catch Exception e
       (log/error e "Error in compare-papers tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error comparing papers: " (.getMessage e)))]))))
+      (es/make-text-tool-result-error (str "Error comparing papers: " (.getMessage e))))))
 
 
 ;; ==========================================
@@ -267,7 +268,7 @@
                                                               review-body))])))
     (catch Exception e
       (log/error e "Error in build-literature-review tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error building literature review: " (.getMessage e)))]))))
+      (es/make-text-tool-result-error (str "Error building literature review: " (.getMessage e))))))
 
 
 ;; ==========================================
@@ -297,7 +298,7 @@
         (eg/make-call-tool-result [(eg/make-text-content report)])))
     (catch Exception e
       (log/error e "Error in export-citations tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error exporting citations: " (.getMessage e)))]))))
+      (es/make-text-tool-result-error (str "Error exporting citations: " (.getMessage e))))))
 
 
 (defn extract-keywords
@@ -362,7 +363,7 @@
         (eg/make-call-tool-result [(eg/make-text-content report)])))
     (catch Exception e
       (log/error e "Error in find-nature-papers-by-abstract tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error searching Nature papers: " (.getMessage e)))]))))
+      (es/make-text-tool-result-error (str "Error searching Nature papers: " (.getMessage e))))))
 
 
 ;; ==========================================
@@ -500,4 +501,4 @@
             (eg/make-call-tool-result [(eg/make-text-content summary-report)])))))
     (catch Exception e
       (log/error e "Error in summarize-paper tool")
-      (eg/make-call-tool-result [(eg/make-text-content (str "Error summarizing paper: " (.getMessage e)))]))))
+      (es/make-text-tool-result-error (str "Error summarizing paper: " (.getMessage e))))))
