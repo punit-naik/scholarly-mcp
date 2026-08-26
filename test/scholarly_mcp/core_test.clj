@@ -115,6 +115,26 @@
         (is (string/includes? text "Literature Synthesis"))))))
 
 
+(deftest tool-error-result-test
+  (testing "Tool exceptions are marked as MCP errors"
+    (with-redefs [api/search-openalex (fn [_query]
+                                        (throw (ex-info "boom" {})))]
+      (let [res (search-papers {:query "test"})
+            text (-> res :content first :text)]
+        (is (= true (:isError res)))
+        (is (string/includes? text "Error searching papers: boom")))))
+
+  (testing "Successful tool calls are not marked as MCP errors"
+    (with-redefs [api/search-openalex (constantly [mock-paper])
+                  api/search-semantic-scholar (constantly [])
+                  api/search-arxiv (constantly [])
+                  api/search-pubmed (constantly [])
+                  api/search-springer (constantly [])
+                  api/search-crossref (constantly [])]
+      (let [res (search-papers {:query "test"})]
+        (is (= false (:isError res)))))))
+
+
 (deftest api-additional-functions-test
   (testing "search-crossref api function"
     (with-redefs [http/get (constantly {:body "{\"message\": {\"items\": []}}"})]
