@@ -6,7 +6,7 @@
     [plumcp.core.api.mcp-server :as ms]
     [plumcp.core.deps.runtime :as rt]
     [scholarly-mcp.api :as api]
-    [scholarly-mcp.tools :refer [deduplicate-papers extract-keywords search-papers get-citations retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper]])
+    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords search-papers get-citations retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper]])
   (:import
     (java.io
       ByteArrayOutputStream)
@@ -228,3 +228,34 @@
               text (-> res :content first :text)]
           (is @called-sampling?)
           (is (= "Sampling Mocked Summary" text)))))))
+
+(deftest dedup-nil-citation-count-test
+  (testing "Deduplication tolerates nil citation counts"
+    (let [papers [{:title "A Great Paper" :doi "10.1234/abc" :citation-count nil}
+                  {:title "a great paper" :doi "https://doi.org/10.1234/abc" :citation-count 20}]]
+      (let [deduped (deduplicate-papers papers)]
+        (is (= 1 (count deduped)))
+        (is (= 20 (:citation-count (first deduped))))))))
+
+(deftest format-paper-markdown-nil-fields-test
+  (testing "Missing fields do not render as the literal string 'nil'"
+    (let [md (format-paper-markdown {:title "Sparse Paper" :year nil :venue nil :citation-count nil})]
+      (is (not (string/includes? md "nil")))
+      (is (string/includes? md "* **Year:** ?"))
+      (is (string/includes? md "**Venue:** Unknown"))
+      (is (not (string/includes? md "**Authors:**")))
+      (is (not (string/includes? md "**Citations:**"))))))
+
+(deftest search-papers-nil-citation-count-test
+  (testing "search_papers does not crash when a source returns nil citation counts"
+    (with-redefs [api/search-openalex (constantly [{:title "OA Paper" :doi "10.1/oa" :citation-count 5}])
+                  api/search-semantic-scholar (constantly [{:title "SS Nil Count Paper" :doi "10.1/ss" :citation-count nil}])
+                  api/search-arxiv (constantly [])
+                  api/search-pubmed (constantly [])
+                  api/search-springer (constantly [])
+                  api/search-crossref (constantly [])]
+      (let [res (search-papers {:query "test"})
+            text (-> res :content first :text)]
+        (is (= false (:isError res)))
+        (is (string/includes? text "SS Nil Count Paper"))
+        (is (not (string/includes? text "nil")))))))

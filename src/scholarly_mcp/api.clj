@@ -81,7 +81,7 @@
                           :authors (map #(get-in % [:author :display_name]) (:authorships item))
                           :venue (get-in item [:primary_location :source :display_name])
                           :abstract (reconstruct-abstract (:abstract_inverted_index item))
-                          :citation-count (:cited_by_count item)
+                          :citation-count (or (:cited_by_count item) 0)
                           :is-oa (get-in item [:open_access :is_oa])
                           :oa-url (get-in item [:open_access :oa_url])})
                        (:results body))]
@@ -112,7 +112,7 @@
            :authors (map #(get-in % [:author :display_name]) (:authorships item))
            :venue (get-in item [:primary_location :source :display_name])
            :abstract (reconstruct-abstract (:abstract_inverted_index item))
-           :citation-count (:cited_by_count item)
+           :citation-count (or (:cited_by_count item) 0)
            :is-oa (get-in item [:open_access :is_oa])
            :oa-url (get-in item [:open_access :oa_url])})
         (do
@@ -151,7 +151,7 @@
                           :authors (map :name (:authors item))
                           :venue (:venue item)
                           :abstract (:abstract item)
-                          :citation-count (:citationCount item)
+                          :citation-count (or (:citationCount item) 0)
                           :url (:url item)})
                        (:data body))]
       (log/info "Semantic Scholar query returned" (count results) "results")
@@ -184,7 +184,7 @@
                           :authors (map :name (:authors item))
                           :venue (:venue item)
                           :abstract (:abstract item)
-                          :citation-count (:citationCount item)
+                          :citation-count (or (:citationCount item) 0)
                           :url (:url item)})
                        (:recommendedPapers body))]
       (log/info "Semantic Scholar recommendations returned" (count results) "results")
@@ -218,7 +218,7 @@
                                           (str (:given author) " " (:family author)))
                                         (:author item))
                           :venue (first (:container-title item))
-                          :citation-count (:is-referenced-by-count item)})
+                          :citation-count (or (:is-referenced-by-count item) 0)})
                        (get-in body [:message :items]))]
       (log/info "Crossref query returned" (count results) "results")
       results)

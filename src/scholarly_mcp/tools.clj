@@ -53,7 +53,7 @@
                           (reduce (fn [acc paper]
                                     (cond-> acc
                                       (and (not (:abstract acc)) (:abstract paper)) (assoc :abstract (:abstract paper))
-                                      (> (:citation-count paper) (or (:citation-count acc) 0)) (assoc :citation-count (:citation-count paper))
+                                      (> (or (:citation-count paper) 0) (or (:citation-count acc) 0)) (assoc :citation-count (:citation-count paper))
                                       (:is-oa paper) (assoc :is-oa (:is-oa paper) :oa-url (:oa-url paper))
                                       (:url paper) (assoc :url (:url paper))))
                                   (first matches)
@@ -72,11 +72,15 @@
 (defn format-paper-markdown
   "Format a single paper's metadata into a standard Markdown item."
   [paper]
-  (let [cleaned-doi (clean-doi (:doi paper))]
-    (str "### " (:title paper) "\n"
-         "* **Authors:** " (string/join ", " (:authors paper)) "\n"
-         "* **Year:** " (:year paper) " | **Venue:** " (:venue paper) "\n"
-         "* **Citations:** " (:citation-count paper) "\n"
+  (let [cleaned-doi (clean-doi (:doi paper))
+        authors (filterv identity (:authors paper))]
+    (str "### " (or (:title paper) "(Unknown title)") "\n"
+         (when (seq authors)
+           (str "* **Authors:** " (string/join ", " authors) "\n"))
+         "* **Year:** " (or (:year paper) "?")
+         " | **Venue:** " (or (:venue paper) "Unknown") "\n"
+         (when-let [citation-count (:citation-count paper)]
+           (str "* **Citations:** " citation-count "\n"))
          (when cleaned-doi (str "* **DOI:** [" cleaned-doi "](https://doi.org/" cleaned-doi ")\n"))
          (when (:is-oa paper) (str "* **Open Access:** [Yes](" (or (:oa-url paper) (:url paper)) ")\n"))
          (when (:abstract paper) (str "* **Abstract:** " (:abstract paper) "\n"))
@@ -104,7 +108,7 @@
             crossref-results (api/search-crossref query)
             all-results (concat oa-results ss-results arxiv-results pm-results springer-results crossref-results)
             deduped (deduplicate-papers all-results)
-            sorted (sort-by :citation-count > deduped)
+            sorted (sort-by #(or (:citation-count %) 0) > deduped)
             report-items (map format-paper-markdown (take 15 sorted))
             report (str "# Search Results for: " query "\n\n"
                         (if (empty? report-items)
@@ -250,14 +254,14 @@
       (let [oa-results (api/search-openalex query)
             ss-results (api/search-semantic-scholar query)
             merged (deduplicate-papers (concat oa-results ss-results))
-            sorted (sort-by :year > merged)
+            sorted (sort-by #(or (:year %) 0) > merged)
             ;; Group by publication year decadal bands or just group by venue
             by-venue (group-by :venue (take 15 sorted))
             review-body (string/join "\n" (for [[venue venue-papers] by-venue
                                                 :when venue]
                                             (str "### Venue: " venue "\n\n"
                                                  (string/join "\n" (map (fn [p]
-                                                                          (str "* **" (:title p) "** (" (:year p) ") by " (string/join ", " (take 3 (:authors p))) "\n"
+                                                                          (str "* **" (:title p) "** (" (or (:year p) "?") ") by " (string/join ", " (take 3 (filterv identity (:authors p)))) "\n"
                                                                                "  *Citation Count:* " (:citation-count p) "\n"
                                                                                (when (:abstract p) (str "  *Summary:* " (subs (:abstract p) 0 (min (count (:abstract p)) 180)) "...\n"))))
                                                                         venue-papers))
@@ -354,7 +358,7 @@
                                          (string/includes? (string/lower-case (:venue p)) "nature")))
                                   combined)
             deduped (deduplicate-papers nature-papers)
-            report-items (map format-paper-markdown (take 10 (sort-by :citation-count > deduped)))
+            report-items (map format-paper-markdown (take 10 (sort-by #(or (:citation-count %) 0) > deduped)))
             report (str "# Related Nature Papers found by Abstract Keywords (" keywords ")\n\n"
                         (if (empty? report-items)
                           "No related papers in Nature journals found."
