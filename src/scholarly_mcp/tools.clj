@@ -170,6 +170,38 @@
 
 
 ;; ==========================================
+;; MCP Tool: find_similar_papers
+;; ==========================================
+
+(defn ^{:mcp-name "find_similar_papers" :mcp-type :tool} find-similar-papers
+  "Find papers similar to a given paper using Semantic Scholar recommendations."
+  [{:keys [^{:doc "DOI of the seed paper (e.g. 10.1038/nature12373), or a Semantic Scholar paper ID" :type "string"} doi]}]
+  (try
+    (log/info "Calling find_similar_papers tool for DOI:" doi)
+    (if (string/blank? doi)
+      (do
+        (log/warn "find_similar_papers tool received empty DOI")
+        (eg/make-call-tool-result [(eg/make-text-content "DOI cannot be empty.")]))
+      (let [clean (clean-doi doi)
+            paper-id (if (re-matches #"^10\." clean)
+                       (str "DOI:" clean)
+                       clean)
+            similar (api/fetch-semantic-scholar-recommendations paper-id)
+            deduped (deduplicate-papers similar)
+            sorted (sort-by #(or (:citation-count %) 0) > deduped)
+            report-items (map format-paper-markdown (take 10 sorted))
+            report (str "# Papers Similar to: " doi "\n\n"
+                        (if (empty? report-items)
+                          "No similar papers found in Semantic Scholar index."
+                          (string/join "\n" report-items)))]
+        (log/info "find_similar_papers completed successfully, returning" (count report-items) "items")
+        (eg/make-call-tool-result [(eg/make-text-content report)])))
+    (catch Exception e
+      (log/error e "Error in find-similar-papers tool")
+      (es/make-text-tool-result-error (str "Error finding similar papers: " (.getMessage e))))))
+
+
+;; ==========================================
 ;; MCP Tool: retrieve_full_text
 ;; ==========================================
 

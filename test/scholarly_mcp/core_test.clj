@@ -6,7 +6,7 @@
     [plumcp.core.api.mcp-server :as ms]
     [plumcp.core.deps.runtime :as rt]
     [scholarly-mcp.api :as api]
-    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords search-papers get-citations retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper]])
+    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords search-papers get-citations find-similar-papers retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper]])
   (:import
     (java.io
       ByteArrayOutputStream)
@@ -259,3 +259,21 @@
         (is (= false (:isError res)))
         (is (string/includes? text "SS Nil Count Paper"))
         (is (not (string/includes? text "nil")))))))
+
+(deftest find-similar-papers-test
+  (testing "find_similar_papers returns recommended papers formatted as markdown"
+    (with-redefs [api/fetch-semantic-scholar-recommendations
+                  (constantly [{:title "Similar One" :doi "10.2/sim1" :citation-count 30}
+                               {:title "Similar Two" :doi "10.2/sim2" :citation-count nil}])]
+      (let [res (find-similar-papers {:doi "10.1/seed"})
+            text (-> res :content first :text)]
+        (is (= false (:isError res)))
+        (is (string/includes? text "Similar One"))
+        (is (string/includes? text "Similar Two"))
+        (is (not (string/includes? text "nil"))))))
+
+  (testing "find_similar_papers with a blank DOI returns a friendly message"
+    (let [res (find-similar-papers {:doi ""})
+          text (-> res :content first :text)]
+      (is (= false (:isError res)))
+      (is (string/includes? text "DOI cannot be empty.")))))
