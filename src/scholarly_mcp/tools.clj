@@ -42,6 +42,18 @@
         (string/trim))))
 
 
+(defn- exception-message
+  "Return a human-readable message for an exception, unwrapping nested causes.
+  Exceptions thrown inside a future are rethrown wrapped in an ExecutionException,
+  whose own message is just the toString of the original; the real message lives on the cause."
+  [e]
+  (let [root (loop [x e]
+               (if-let [cause (.getCause x)]
+                 (recur cause)
+                 x))]
+    (or (.getMessage root) (str root))))
+
+
 (defn deduplicate-papers
   "Deduplicate a collection of paper maps by clean DOI first, then by clean title."
   [papers]
@@ -100,13 +112,10 @@
       (do
         (log/warn "search_papers tool received empty query")
         (eg/make-call-tool-result [(eg/make-text-content "Query cannot be empty.")]))
-      (let [oa-results (api/search-openalex query)
-            ss-results (api/search-semantic-scholar query)
-            arxiv-results (api/search-arxiv query)
-            pm-results (api/search-pubmed query)
-            springer-results (api/search-springer query)
-            crossref-results (api/search-crossref query)
-            all-results (concat oa-results ss-results arxiv-results pm-results springer-results crossref-results)
+      (let [search-fns [api/search-openalex api/search-semantic-scholar api/search-arxiv
+                        api/search-pubmed api/search-crossref api/search-springer]
+            futures (map #(future (% query)) search-fns)
+            all-results (apply concat (map deref futures))
             deduped (deduplicate-papers all-results)
             sorted (sort-by #(or (:citation-count %) 0) > deduped)
             report-items (map format-paper-markdown (take 15 sorted))
@@ -118,7 +127,7 @@
         (eg/make-call-tool-result [(eg/make-text-content report)])))
     (catch Exception e
       (log/error e "Error in search-papers tool")
-      (es/make-text-tool-result-error (str "Error searching papers: " (.getMessage e))))))
+      (es/make-text-tool-result-error (str "Error searching papers: " (exception-message e))))))
 
 
 ;; ==========================================
