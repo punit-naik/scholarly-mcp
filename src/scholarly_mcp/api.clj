@@ -64,13 +64,14 @@
 
 (defn search-openalex
   "Search papers on OpenAlex using the provided query."
-  [query & [page-size]]
+  [query & [page-size extra-query-params]]
   (try
     (log/info "Searching OpenAlex for query:" query)
     (let [url "https://api.openalex.org/works"
           resp (http/get url {:headers default-headers
-                              :query-params {:search query
-                                             :per_page (or page-size 10)}})
+                              :query-params (merge {:search query
+                                                    :per_page (or page-size 10)}
+                                                   (or extra-query-params {}))})
           body (safe-json-parse (:body resp))
           results (map (fn [item]
                          {:source "OpenAlex"

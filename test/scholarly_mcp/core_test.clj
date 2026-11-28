@@ -315,3 +315,32 @@
                     api/search-springer (constantly [])]
         (search-papers {:query "test" :limit 7})
         (is (= 7 @seen))))))
+
+
+(deftest get-citations-sorting-test
+  (testing "get_citations sorts citing papers by citation count and tolerates nil counts"
+    (with-redefs [http/get (constantly {:body "{\"results\": [{\"title\": \"Low Cited\", \"cited_by_count\": 1}, {\"title\": \"High Cited\", \"cited_by_count\": 500}, {\"title\": \"Nil Count\"}]}"})]
+      (let [res (get-citations {:doi "10.1234/mock"})
+            text (-> res :content first :text)
+            high-pos (.indexOf text "High Cited")
+            low-pos (.indexOf text "Low Cited")
+            nil-pos (.indexOf text "Nil Count")]
+        (is (= false (:isError res)))
+        (is (not (string/includes? text "nil")))
+        (is (< high-pos low-pos nil-pos))))))
+
+
+(deftest nature-tool-openalex-filter-test
+  (testing "find_nature_papers_by_abstract passes an OpenAlex source filter instead of free-text 'venue:Nature'"
+    (let [oa-args (atom nil)]
+      (with-redefs [api/search-openalex (fn [& args]
+                                          (reset! oa-args args)
+                                          [])
+                    api/search-semantic-scholar (constantly [{:title "Nature Mock" :doi "10.4/nat" :venue "Nature" :citation-count 5}])]
+        (let [res (find-nature-papers-by-abstract {:abstract "some quantum computing abstract"})
+              text (-> res :content first :text)]
+          (is (= false (:isError res)))
+          (is (string/includes? text "Nature Mock"))
+          (is (not (string/includes? (first @oa-args) "venue:")))
+          (is (= "primary_location.source.display_name.search:nature"
+                 (:filter (nth @oa-args 2)))))))))

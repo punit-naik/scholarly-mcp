@@ -190,9 +190,10 @@
                               :year (:publication_year item)
                               :venue (get-in item [:primary_location :source :display_name])
                               :doi (:doi item)
-                              :citation-count (:cited_by_count item)})
+                              :citation-count (or (:cited_by_count item) 0)})
                            (:results body))
-            report-items (map format-paper-markdown (take 15 oa-citing))
+            sorted-citing (sort-by #(or (:citation-count %) 0) > oa-citing)
+            report-items (map format-paper-markdown (take 15 sorted-citing))
             report (str "# Papers citing DOI: " doi "\n\n"
                         (if (empty? report-items)
                           "No citing papers found in OpenAlex index."
@@ -422,10 +423,9 @@
         (log/warn "find_nature_papers_by_abstract tool received empty abstract")
         (eg/make-call-tool-result [(eg/make-text-content "Abstract cannot be empty.")]))
       (let [keywords (extract-keywords abstract 4)
-            ;; Search Nature papers on OpenAlex and Semantic Scholar using keywords
-            search-query (str keywords " venue:Nature")
-            _ (log/info "Nature lookup search query:" search-query)
-            results-oa (api/search-openalex search-query)
+            ;; Search OpenAlex restricted to Nature-family venues, plus Semantic Scholar by keywords
+            _ (log/info "Nature lookup search query:" keywords)
+            results-oa (api/search-openalex keywords nil {:filter "primary_location.source.display_name.search:nature"})
             results-ss (api/search-semantic-scholar keywords)
             combined (concat results-oa results-ss)
             ;; Filter where venue name contains "Nature"
