@@ -9,7 +9,7 @@ A Clojure-based Model Context Protocol (MCP) server powered by the [plumcp](http
 
 The server exposes the following MCP tools to help AI assistants search, analyze, and synthesize literature:
 
-1. `search_papers`: Aggregates and deduplicates searches across all 6 databases.
+1. `search_papers`: Aggregates and deduplicates searches across all 6 databases (supports optional `year-from`, `year-to`, `oa-only`, and `limit` filters).
 2. `get_citations`: Fetches works citing a specific paper by DOI (via OpenAlex).
 3. `find_similar_papers`: Recommends related papers for a given DOI using Semantic Scholar's recommendations API.
 4. `retrieve_full_text`: Looks up metadata and retrieves Open Access (OA) download links.

@@ -117,7 +117,7 @@
 
 (deftest tool-error-result-test
   (testing "Tool exceptions are marked as MCP errors"
-    (with-redefs [api/search-openalex (fn [_query]
+    (with-redefs [api/search-openalex (fn [& _args]
                                         (throw (ex-info "boom" {})))]
       (let [res (search-papers {:query "test"})
             text (-> res :content first :text)]
@@ -277,3 +277,41 @@
           text (-> res :content first :text)]
       (is (= false (:isError res)))
       (is (string/includes? text "DOI cannot be empty.")))))
+
+(deftest search-papers-filters-test
+  (testing "year-from filters out older papers"
+    (with-redefs [api/search-openalex (fn [_q _n] [{:title "Old Paper" :doi "10.3/old" :year 2015 :citation-count 5}])
+                  api/search-semantic-scholar (constantly [{:title "New Paper" :doi "10.3/new" :year 2024 :citation-count 9}])
+                  api/search-arxiv (constantly [])
+                  api/search-pubmed (constantly [])
+                  api/search-crossref (constantly [])
+                  api/search-springer (constantly [])]
+      (let [res (search-papers {:query "test" :year-from 2020})
+            text (-> res :content first :text)]
+        (is (= false (:isError res)))
+        (is (string/includes? text "New Paper"))
+        (is (not (string/includes? text "Old Paper"))))))
+
+  (testing "oa-only keeps only open-access papers"
+    (with-redefs [api/search-openalex (fn [_q _n] [{:title "Closed Paper" :doi "10.3/closed" :year 2024 :citation-count 5}])
+                  api/search-semantic-scholar (constantly [{:title "OA Paper" :doi "10.3/oa" :year 2024 :is-oa true :oa-url "http://oa.example/paper" :citation-count 9}])
+                  api/search-arxiv (constantly [])
+                  api/search-pubmed (constantly [])
+                  api/search-crossref (constantly [])
+                  api/search-springer (constantly [])]
+      (let [res (search-papers {:query "test" :oa-only true})
+            text (-> res :content first :text)]
+        (is (= false (:isError res)))
+        (is (string/includes? text "OA Paper"))
+        (is (not (string/includes? text "Closed Paper"))))))
+
+  (testing "limit is passed through as the per-source page size"
+    (let [seen (atom nil)]
+      (with-redefs [api/search-openalex (fn [_q n] (reset! seen n) [])
+                    api/search-semantic-scholar (constantly [])
+                    api/search-arxiv (constantly [])
+                    api/search-pubmed (constantly [])
+                    api/search-crossref (constantly [])
+                    api/search-springer (constantly [])]
+        (search-papers {:query "test" :limit 7})
+        (is (= 7 @seen))))))

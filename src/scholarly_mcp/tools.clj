@@ -54,6 +54,33 @@
     (or (.getMessage root) (str root))))
 
 
+(defn- paper-year
+  "Coerce a paper's :year field (integer or string, depending on source) to an integer, or nil if absent."
+  [paper]
+  (when-let [y (:year paper)]
+    (if (number? y)
+      (int y)
+      (some->> (str y) (re-find #"\d{4}") Integer/parseInt))))
+
+
+(defn- within-year-range?
+  "True if the paper's year falls within [from to]; either bound may be nil.
+  When a bound is specified, papers without a parseable year are excluded."
+  [paper from to]
+  (if (or from to)
+    (let [y (paper-year paper)]
+      (and y
+           (or (nil? from) (>= y from))
+           (or (nil? to)   (<= y to))))
+    true))
+
+
+(defn- open-access?
+  "True if the paper is flagged as open access or carries an OA download URL."
+  [paper]
+  (boolean (or (:is-oa paper) (:oa-url paper))))
+
+
 (defn deduplicate-papers
   "Deduplicate a collection of paper maps by clean DOI first, then by clean title."
   [papers]
@@ -105,20 +132,28 @@
 
 (defn ^{:mcp-name "search_papers" :mcp-type :tool} search-papers
   "Search papers by topic across multiple academic indexes (OpenAlex, Semantic Scholar, arXiv, PubMed)."
-  [{:keys [^{:doc "Search query / topic" :type "string"} query]}]
+  [{:keys [^{:doc "Search query / topic" :type "string"} query
+          ^{:doc "Only include papers published in this year or later (e.g. 2023)" :type "integer"} year-from
+          ^{:doc "Only include papers published in this year or earlier (e.g. 2024)" :type "integer"} year-to
+          ^{:doc "If true, only return open-access papers" :type "boolean"} oa-only
+          ^{:doc "Maximum number of results to return (default 15)" :type "integer"} limit]}]
   (try
     (log/info "Calling search_papers tool for query:" query)
     (if (string/blank? query)
       (do
         (log/warn "search_papers tool received empty query")
         (eg/make-call-tool-result [(eg/make-text-content "Query cannot be empty.")]))
-      (let [search-fns [api/search-openalex api/search-semantic-scholar api/search-arxiv
+      (let [page-size (or limit 15)
+            search-fns [api/search-openalex api/search-semantic-scholar api/search-arxiv
                         api/search-pubmed api/search-crossref api/search-springer]
-            futures (map #(future (% query)) search-fns)
+            futures (map #(future (% query page-size)) search-fns)
             all-results (apply concat (map deref futures))
-            deduped (deduplicate-papers all-results)
+            filtered (->> all-results
+                          (filter #(within-year-range? % year-from year-to))
+                          (filter #(if oa-only (open-access? %) true)))
+            deduped (deduplicate-papers filtered)
             sorted (sort-by #(or (:citation-count %) 0) > deduped)
-            report-items (map format-paper-markdown (take 15 sorted))
+            report-items (map format-paper-markdown (take page-size sorted))
             report (str "# Search Results for: " query "\n\n"
                         (if (empty? report-items)
                           "No results found."

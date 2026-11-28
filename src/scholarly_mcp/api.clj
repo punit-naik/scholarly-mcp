@@ -64,13 +64,13 @@
 
 (defn search-openalex
   "Search papers on OpenAlex using the provided query."
-  [query]
+  [query & [page-size]]
   (try
     (log/info "Searching OpenAlex for query:" query)
     (let [url "https://api.openalex.org/works"
           resp (http/get url {:headers default-headers
                               :query-params {:search query
-                                             :per_page 10}})
+                                             :per_page (or page-size 10)}})
           body (safe-json-parse (:body resp))
           results (map (fn [item]
                          {:source "OpenAlex"
@@ -129,7 +129,7 @@
 
 (defn search-semantic-scholar
   "Search papers on Semantic Scholar using the provided query."
-  [query]
+  [query & [page-size]]
   (try
     (log/info "Searching Semantic Scholar for query:" query)
     (let [url "https://api.semanticscholar.org/graph/v1/paper/search"
@@ -139,7 +139,7 @@
                     default-headers)
           resp (http/get url {:headers headers
                               :query-params {:query query
-                                             :limit 10
+                                             :limit (or page-size 10)
                                              :fields "title,authors,year,externalIds,citationCount,abstract,url,venue"}})
           body (safe-json-parse (:body resp))
           results (map (fn [item]
@@ -200,13 +200,13 @@
 
 (defn search-crossref
   "Search papers on Crossref using the provided query."
-  [query]
+  [query & [page-size]]
   (try
     (log/info "Searching Crossref for query:" query)
     (let [url "https://api.crossref.org/works"
           resp (http/get url {:headers default-headers
                               :query-params {:query query
-                                             :rows 10}})
+                                             :rows (or page-size 10)}})
           body (safe-json-parse (:body resp))
           results (map (fn [item]
                          {:source "Crossref"
@@ -272,13 +272,13 @@
 
 (defn search-arxiv
   "Search papers on arXiv using the export query API."
-  [query]
+  [query & [page-size]]
   (try
     (log/info "Searching arXiv for query:" query)
     (let [url "https://export.arxiv.org/api/query"
           resp (http/get url {:headers default-headers
                               :query-params {:search_query (str "all:" query)
-                                             :max_results 10}})
+                                             :max_results (or page-size 10)}})
           entries (parse-arxiv-xml (:body resp))
           results (map (fn [entry]
                          (let [id (extract-child-content entry :id)
@@ -312,7 +312,7 @@
 
 (defn search-pubmed
   "Search papers on PubMed using esearch and esummary APIs."
-  [query]
+  [query & [page-size]]
   (try
     (log/info "Searching PubMed for query:" query)
     (let [search-url "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
@@ -320,7 +320,7 @@
                                             :query-params {:db "pubmed"
                                                            :term query
                                                            :retmode "json"
-                                                           :retmax 10}})
+                                                           :retmax (or page-size 10)}})
           search-body (safe-json-parse (:body search-resp))
           ids (get-in search-body [:esearchresult :idlist])]
       (if (seq ids)
@@ -364,7 +364,7 @@
 
 (defn search-springer
   "Search papers on Springer Nature metadata API (requires SPRINGER_API_KEY)."
-  [query]
+  [query & [page-size]]
   (if-let [api-key (env-var "SPRINGER_API_KEY")]
     (try
       (log/info "Searching Springer Nature for query:" query)
@@ -372,7 +372,7 @@
             resp (http/get url {:headers default-headers
                                 :query-params {:q query
                                                :api_key api-key
-                                               :p 10}})
+                                               :p (or page-size 10)}})
             body (safe-json-parse (:body resp))
             results (map (fn [item]
                            {:source "Springer Nature"
