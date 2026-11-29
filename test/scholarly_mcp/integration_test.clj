@@ -92,6 +92,7 @@
             (is (contains? tool-names "search_papers"))
             (is (contains? tool-names "get_citations"))
             (is (contains? tool-names "get_references"))
+            (is (contains? tool-names "search_author"))
             (is (contains? tool-names "find_similar_papers"))
             (is (contains? tool-names "find_nature_papers_by_abstract"))
             (is (contains? tool-names "compare_papers"))

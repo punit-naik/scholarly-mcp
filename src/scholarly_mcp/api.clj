@@ -151,6 +151,72 @@
       [])))
 
 
+(defn- openalex-author->map
+  "Normalize an OpenAlex author JSON map into an internal author profile map."
+  [author]
+  (let [affs (or (seq (keep :display_name (:last_known_institutions author)))
+                 (when-let [single (get-in author [:last_known_institution :display_name])]
+                   [single])
+                 [])]
+    {:id (:id author)
+     :name (:display_name author)
+     :orcid (:orcid author)
+     :affiliations affs
+     :works-count (or (:works_count author) 0)
+     :cited-by-count (or (:cited_by_count author) 0)
+     :h-index (get-in author [:summary_stats :h_index])
+     :i10-index (get-in author [:summary_stats :i10_index])
+     :topics (->> (:topics author)
+                  (take 5)
+                  (keep :display_name))}))
+
+
+(defn search-openalex-author
+  "Search or look up an author profile in OpenAlex by name, ORCID, or OpenAlex author ID."
+  [query]
+  (try
+    (log/info "Searching OpenAlex author for query:" query)
+    (let [trimmed (string/trim query)
+          orcid-match (re-find #"\d{4}-\d{4}-\d{4}-\d{3}[0-9X]" trimmed)
+          id-match (re-find #"^A\d+$" (last (string/split trimmed #"/")))
+          direct-url (cond
+                       orcid-match (str "https://api.openalex.org/authors/https://orcid.org/" orcid-match)
+                       id-match (str "https://api.openalex.org/authors/" id-match))]
+      (if direct-url
+        (let [resp (http/get direct-url {:headers default-headers})
+              author (safe-json-parse (:body resp))]
+          (if (:id author)
+            [(openalex-author->map author)]
+            []))
+        (let [url "https://api.openalex.org/authors"
+              resp (http/get url {:headers default-headers
+                                  :query-params {:search trimmed
+                                                 :per_page 5}})
+              body (safe-json-parse (:body resp))]
+          (mapv openalex-author->map (:results body)))))
+    (catch Exception e
+      (log-error "OpenAlex author search error:" (.getMessage e))
+      [])))
+
+
+(defn fetch-author-works
+  "Fetch top-cited works for an OpenAlex author ID."
+  [author-id & [limit]]
+  (try
+    (log/info "Fetching works for OpenAlex author:" author-id)
+    (let [short-id (last (string/split (str author-id) #"/"))
+          url "https://api.openalex.org/works"
+          resp (http/get url {:headers default-headers
+                              :query-params {:filter (str "authorships.author.id:" short-id)
+                                             :sort "cited_by_count:desc"
+                                             :per_page (min (or limit 10) 25)}})
+          body (safe-json-parse (:body resp))]
+      (map openalex-item->paper (:results body)))
+    (catch Exception e
+      (log-error "OpenAlex fetch author works error:" (.getMessage e))
+      [])))
+
+
 ;; ==========================================
 ;; Semantic Scholar API
 ;; ==========================================

@@ -235,6 +235,71 @@
 
 
 ;; ==========================================
+;; MCP Tool: search_author
+;; ==========================================
+
+(defn- format-author-summary-line
+  "Format a brief single-line summary for a candidate OpenAlex author."
+  [author]
+  (let [aff (first (:affiliations author))
+        short-id (last (string/split (str (:id author)) #"/"))]
+    (str "* **" (or (:name author) "Unknown") "**"
+         (when aff (str " (" aff ")"))
+         " — " (or (:cited-by-count author) 0) " citations"
+         (when short-id (str " | ID: `" short-id "`")))))
+
+
+(defn ^{:mcp-name "search_author" :mcp-type :tool} search-author
+  "Look up an academic author's profile, metrics, and top-cited works via OpenAlex."
+  [{:keys [^{:doc "Author name, ORCID (e.g. 0000-0002-1825-0097), or OpenAlex author ID (e.g. A5023888391)" :type "string"} query
+           ^{:doc "Maximum number of top works to return (default 10, max 25)" :type "integer"} limit]}]
+  (try
+    (log/info "Calling search_author tool for query:" query)
+    (if (string/blank? query)
+      (do
+        (log/warn "search_author tool received empty query")
+        (eg/make-call-tool-result [(eg/make-text-content "Author query cannot be empty.")]))
+      (let [max-works (min (max 1 (or limit 10)) 25)
+            authors (api/search-openalex-author query)]
+        (if (empty? authors)
+          (eg/make-call-tool-result [(eg/make-text-content (str "No matching author found in OpenAlex for: " query))])
+          (let [primary (first authors)
+                others (rest authors)
+                works (api/fetch-author-works (:id primary) max-works)
+                sorted-works (sort-by #(or (:citation-count %) 0) > works)
+                affs (:affiliations primary)
+                topics (:topics primary)
+                profile-section (str "# Author Profile: " (or (:name primary) "Unknown") "\n\n"
+                                     (when (seq affs)
+                                       (str "* **Affiliations:** " (string/join ", " affs) "\n"))
+                                     (when (:orcid primary)
+                                       (str "* **ORCID:** " (:orcid primary) "\n"))
+                                     (when (:id primary)
+                                       (str "* **OpenAlex ID:** " (:id primary) "\n"))
+                                     "* **Works:** " (or (:works-count primary) 0)
+                                     " | **Citations:** " (or (:cited-by-count primary) 0)
+                                     (when-let [h (:h-index primary)] (str " | **h-index:** " h))
+                                     (when-let [i10 (:i10-index primary)] (str " | **i10-index:** " i10))
+                                     "\n"
+                                     (when (seq topics)
+                                       (str "* **Top Research Topics:** " (string/join ", " topics) "\n")))
+                works-section (str "\n## Top Cited Publications\n\n"
+                                   (if (empty? sorted-works)
+                                     "No publications found for this author."
+                                     (string/join "\n" (map format-paper-markdown (take max-works sorted-works)))))
+                others-section (when (seq others)
+                                 (str "\n## Other Matching Authors\n\n"
+                                      (string/join "\n" (map format-author-summary-line others))
+                                      "\n"))
+                report (str profile-section works-section others-section)]
+            (log/info "search_author completed successfully for:" (:name primary))
+            (eg/make-call-tool-result [(eg/make-text-content report)])))))
+    (catch Exception e
+      (log/error e "Error in search-author tool")
+      (es/make-text-tool-result-error (str "Error searching author: " (exception-message e))))))
+
+
+;; ==========================================
 ;; MCP Tool: find_similar_papers
 ;; ==========================================
 

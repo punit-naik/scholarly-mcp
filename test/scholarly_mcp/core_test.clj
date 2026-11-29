@@ -6,7 +6,7 @@
     [plumcp.core.api.mcp-server :as ms]
     [plumcp.core.deps.runtime :as rt]
     [scholarly-mcp.api :as api]
-    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords search-papers get-citations get-references find-similar-papers retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper]])
+    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords search-papers get-citations get-references search-author find-similar-papers retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper]])
   (:import
     (java.io
       ByteArrayOutputStream)
@@ -380,3 +380,52 @@
         (is (= false (:isError res)))
         (is (string/includes? text "# References cited by DOI: 10.1234/seed"))
         (is (< (.indexOf text "Paper High") (.indexOf text "Paper Low")))))))
+
+
+(deftest search-author-test
+  (testing "search-openalex-author detects ORCID and OpenAlex IDs vs name queries"
+    (let [called-urls (atom [])]
+      (with-redefs [http/get (fn [url _opts]
+                               (swap! called-urls conj url)
+                               (if (string/includes? url "/authors/")
+                                 {:body "{\"id\": \"https://openalex.org/A123\", \"display_name\": \"Ada Lovelace\", \"orcid\": \"https://orcid.org/0000-0002-1825-0097\", \"works_count\": 10, \"cited_by_count\": 5000, \"summary_stats\": {\"h_index\": 9, \"i10_index\": 8}, \"last_known_institutions\": [{\"display_name\": \"Analytical Engine Lab\"}], \"topics\": [{\"display_name\": \"Computing\"}]}"}
+                                 {:body "{\"results\": [{\"id\": \"https://openalex.org/A999\", \"display_name\": \"Alan Turing\", \"works_count\": 20, \"cited_by_count\": 9000}]}"}))]
+        (let [by-orcid (api/search-openalex-author "0000-0002-1825-0097")
+              by-id (api/search-openalex-author "A123")
+              by-name (api/search-openalex-author "Alan Turing")]
+          (is (= "https://api.openalex.org/authors/https://orcid.org/0000-0002-1825-0097" (first @called-urls)))
+          (is (= "https://api.openalex.org/authors/A123" (second @called-urls)))
+          (is (= "https://api.openalex.org/authors" (nth @called-urls 2)))
+          (is (= "Ada Lovelace" (:name (first by-orcid))))
+          (is (= 9 (:h-index (first by-id))))
+          (is (= "Alan Turing" (:name (first by-name))))))))
+
+  (testing "search_author renders profile metrics, top works, and disambiguation candidates"
+    (let [blank-res (search-author {:query ""})]
+      (is (= false (:isError blank-res)))
+      (is (string/includes? (-> blank-res :content first :text) "Author query cannot be empty.")))
+    (with-redefs [api/search-openalex-author
+                  (constantly [{:id "https://openalex.org/A123"
+                                :name "Geoffrey Hinton"
+                                :orcid "https://orcid.org/0000-0001-0000-0000"
+                                :affiliations ["University of Toronto"]
+                                :works-count 300
+                                :cited-by-count 800000
+                                :h-index 180
+                                :i10-index 280
+                                :topics ["Deep Learning" "Neural Networks"]}
+                               {:id "https://openalex.org/A456"
+                                :name "G. Hinton"
+                                :affiliations ["Other Institute"]
+                                :cited-by-count 42}])
+                  api/fetch-author-works
+                  (constantly [{:title "ImageNet Classification" :year 2012 :citation-count 150000 :doi "10.1/alexnet"}])]
+      (let [res (search-author {:query "Geoffrey Hinton" :limit 5})
+            text (-> res :content first :text)]
+        (is (= false (:isError res)))
+        (is (string/includes? text "# Author Profile: Geoffrey Hinton"))
+        (is (string/includes? text "**h-index:** 180"))
+        (is (string/includes? text "University of Toronto"))
+        (is (string/includes? text "ImageNet Classification"))
+        (is (string/includes? text "## Other Matching Authors"))
+        (is (string/includes? text "G. Hinton"))))))
