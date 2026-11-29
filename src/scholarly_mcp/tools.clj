@@ -206,6 +206,35 @@
 
 
 ;; ==========================================
+;; MCP Tool: get_references
+;; ==========================================
+
+(defn ^{:mcp-name "get_references" :mcp-type :tool} get-references
+  "Find foundational papers referenced (cited) by a specific DOI."
+  [{:keys [^{:doc "The DOI of the paper" :type "string"} doi
+           ^{:doc "Maximum number of references to return (default 15, max 50)" :type "integer"} limit]}]
+  (try
+    (log/info "Calling get_references tool for DOI:" doi)
+    (if (string/blank? doi)
+      (do
+        (log/warn "get_references tool received empty DOI")
+        (eg/make-call-tool-result [(eg/make-text-content "DOI cannot be empty.")]))
+      (let [max-refs (min (max 1 (or limit 15)) 50)
+            refs (api/fetch-openalex-references doi max-refs)
+            sorted-refs (sort-by #(or (:citation-count %) 0) > refs)
+            report-items (map format-paper-markdown (take max-refs sorted-refs))
+            report (str "# References cited by DOI: " doi "\n\n"
+                        (if (empty? report-items)
+                          "No referenced papers found in OpenAlex index."
+                          (string/join "\n" report-items)))]
+        (log/info "get_references completed successfully, returning" (count report-items) "references")
+        (eg/make-call-tool-result [(eg/make-text-content report)])))
+    (catch Exception e
+      (log/error e "Error in get-references tool")
+      (es/make-text-tool-result-error (str "Error fetching references: " (exception-message e))))))
+
+
+;; ==========================================
 ;; MCP Tool: find_similar_papers
 ;; ==========================================
 

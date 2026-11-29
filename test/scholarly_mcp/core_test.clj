@@ -6,7 +6,7 @@
     [plumcp.core.api.mcp-server :as ms]
     [plumcp.core.deps.runtime :as rt]
     [scholarly-mcp.api :as api]
-    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords search-papers get-citations find-similar-papers retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper]])
+    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords search-papers get-citations get-references find-similar-papers retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper]])
   (:import
     (java.io
       ByteArrayOutputStream)
@@ -344,3 +344,39 @@
           (is (not (string/includes? (first @oa-args) "venue:")))
           (is (= "primary_location.source.display_name.search:nature"
                  (:filter (nth @oa-args 2)))))))))
+
+
+(deftest get-references-test
+  (testing "fetch-openalex-references resolves referenced_works in a batch query"
+    (let [calls (atom [])]
+      (with-redefs [http/get (fn [url opts]
+                               (swap! calls conj [url opts])
+                               (if (string/includes? url "works/https://doi.org/")
+                                 {:body "{\"referenced_works\": [\"https://openalex.org/W111\", \"https://openalex.org/W222\"]}"}
+                                 {:body "{\"results\": [{\"id\": \"https://openalex.org/W222\", \"title\": \"Foundational Paper\", \"publication_year\": 2018, \"cited_by_count\": 1200, \"doi\": \"https://doi.org/10.1000/found\"}]}"}))]
+        (let [refs (api/fetch-openalex-references "https://doi.org/10.1234/seed" 10)]
+          (is (= 1 (count refs)))
+          (is (= "Foundational Paper" (:title (first refs))))
+          (is (= 1200 (:citation-count (first refs))))
+          (is (= "ids.openalex:W111|W222" (get-in (second @calls) [1 :query-params :filter])))))))
+
+  (testing "fetch-openalex-references skips batch call when referenced_works is empty"
+    (let [call-count (atom 0)]
+      (with-redefs [http/get (fn [_url _opts]
+                               (swap! call-count inc)
+                               {:body "{\"referenced_works\": []}"})]
+        (is (empty? (api/fetch-openalex-references "10.1234/empty")))
+        (is (= 1 @call-count)))))
+
+  (testing "get_references formats sorted references and handles blank DOI"
+    (let [blank-res (get-references {:doi "  "})]
+      (is (= false (:isError blank-res)))
+      (is (string/includes? (-> blank-res :content first :text) "DOI cannot be empty.")))
+    (with-redefs [api/fetch-openalex-references
+                  (constantly [{:title "Paper Low" :doi "10.1/low" :citation-count 5}
+                               {:title "Paper High" :doi "10.1/high" :citation-count 500}])]
+      (let [res (get-references {:doi "10.1234/seed"})
+            text (-> res :content first :text)]
+        (is (= false (:isError res)))
+        (is (string/includes? text "# References cited by DOI: 10.1234/seed"))
+        (is (< (.indexOf text "Paper High") (.indexOf text "Paper Low")))))))

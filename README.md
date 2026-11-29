@@ -11,13 +11,14 @@ The server exposes the following MCP tools to help AI assistants search, analyze
 
 1. `search_papers`: Aggregates and deduplicates searches across all 6 databases (supports optional `year-from`, `year-to`, `oa-only`, and `limit` filters).
 2. `get_citations`: Fetches works citing a specific paper by DOI (via OpenAlex).
-3. `find_similar_papers`: Recommends related papers for a given DOI using Semantic Scholar's recommendations API.
-4. `retrieve_full_text`: Looks up metadata and retrieves Open Access (OA) download links.
-5. `compare_papers`: Generates a side-by-side Markdown comparison table and abstracts summary for multiple DOIs.
-6. `build_literature_review`: Synthesizes search results, grouping them by publication venue.
-7. `export_citations`: Retrieves formatted references in BibTeX or RIS formats.
-8. `find_nature_papers_by_abstract`: Recommends related Nature journal publications based on keywords extracted from an abstract.
-9. `summarize_paper`: Reuses `retrieve_full_text` to locate open-access PDFs/HTML, extracting full-text content and generating detailed summaries via the client's native sampling capability or server-side API keys (falling back to structured excerpts if no keys are configured).
+3. `get_references`: Fetches foundational works referenced (cited) by a specific paper by DOI (via OpenAlex).
+4. `find_similar_papers`: Recommends related papers for a given DOI using Semantic Scholar's recommendations API.
+5. `retrieve_full_text`: Looks up metadata and retrieves Open Access (OA) download links.
+6. `compare_papers`: Generates a side-by-side Markdown comparison table and abstracts summary for multiple DOIs.
+7. `build_literature_review`: Synthesizes search results, grouping them by publication venue.
+8. `export_citations`: Retrieves formatted references in BibTeX or RIS formats.
+9. `find_nature_papers_by_abstract`: Recommends related Nature journal publications based on keywords extracted from an abstract.
+10. `summarize_paper`: Reuses `retrieve_full_text` to locate open-access PDFs/HTML, extracting full-text content and generating detailed summaries via the client's native sampling capability or server-side API keys (falling back to structured excerpts if no keys are configured).
 
 ---
 

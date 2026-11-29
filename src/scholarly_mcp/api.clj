@@ -62,6 +62,22 @@
       (string/join " " (map second sorted-words)))))
 
 
+(defn- openalex-item->paper
+  "Normalize an OpenAlex work JSON map into the internal paper representation."
+  [item]
+  {:source "OpenAlex"
+   :id (:id item)
+   :title (:title item)
+   :doi (:doi item)
+   :year (:publication_year item)
+   :authors (map #(get-in % [:author :display_name]) (:authorships item))
+   :venue (get-in item [:primary_location :source :display_name])
+   :abstract (reconstruct-abstract (:abstract_inverted_index item))
+   :citation-count (or (:cited_by_count item) 0)
+   :is-oa (get-in item [:open_access :is_oa])
+   :oa-url (get-in item [:open_access :oa_url])})
+
+
 (defn search-openalex
   "Search papers on OpenAlex using the provided query."
   [query & [page-size extra-query-params]]
@@ -73,19 +89,7 @@
                                                     :per_page (or page-size 10)}
                                                    (or extra-query-params {}))})
           body (safe-json-parse (:body resp))
-          results (map (fn [item]
-                         {:source "OpenAlex"
-                          :id (:id item)
-                          :title (:title item)
-                          :doi (:doi item)
-                          :year (:publication_year item)
-                          :authors (map #(get-in % [:author :display_name]) (:authorships item))
-                          :venue (get-in item [:primary_location :source :display_name])
-                          :abstract (reconstruct-abstract (:abstract_inverted_index item))
-                          :citation-count (or (:cited_by_count item) 0)
-                          :is-oa (get-in item [:open_access :is_oa])
-                          :oa-url (get-in item [:open_access :oa_url])})
-                       (:results body))]
+          results (map openalex-item->paper (:results body))]
       (log/info "OpenAlex query returned" (count results) "results")
       results)
     (catch Exception e
@@ -105,23 +109,46 @@
       (if item
         (do
           (log/info "Found OpenAlex metadata for DOI:" doi)
-          {:source "OpenAlex"
-           :id (:id item)
-           :title (:title item)
-           :doi (:doi item)
-           :year (:publication_year item)
-           :authors (map #(get-in % [:author :display_name]) (:authorships item))
-           :venue (get-in item [:primary_location :source :display_name])
-           :abstract (reconstruct-abstract (:abstract_inverted_index item))
-           :citation-count (or (:cited_by_count item) 0)
-           :is-oa (get-in item [:open_access :is_oa])
-           :oa-url (get-in item [:open_access :oa_url])})
+          (openalex-item->paper item))
         (do
           (log/warn "No paper found in OpenAlex for DOI:" doi)
           nil)))
     (catch Exception e
       (log-error "OpenAlex fetch by DOI error:" (.getMessage e))
       nil)))
+
+
+(defn fetch-openalex-references
+  "Fetch papers referenced (cited) by a given DOI via OpenAlex."
+  [doi & [limit]]
+  (try
+    (log/info "Fetching OpenAlex references for DOI:" doi)
+    (let [clean-doi (string/replace doi #"https?://(dx\.)?doi\.org/" "")
+          work-url (str "https://api.openalex.org/works/https://doi.org/" clean-doi)
+          work-resp (http/get work-url {:headers default-headers})
+          work (safe-json-parse (:body work-resp))
+          ref-urls (or (:referenced_works work) [])
+          max-refs (min (or limit 15) 50)
+          ref-ids (->> ref-urls
+                       (keep #(last (string/split (str %) #"/")))
+                       (remove string/blank?)
+                       (take max-refs))]
+      (if (seq ref-ids)
+        (let [batch-url "https://api.openalex.org/works"
+              batch-resp (http/get batch-url {:headers default-headers
+                                              :query-params {:filter (str "ids.openalex:" (string/join "|" ref-ids))
+                                                             :per_page (count ref-ids)
+                                                             :sort "cited_by_count:desc"}})
+              batch-body (safe-json-parse (:body batch-resp))
+              results (map openalex-item->paper (:results batch-body))]
+          (log/info "OpenAlex references query returned" (count results) "works")
+          results)
+        (do
+          (log/info "No referenced_works found in OpenAlex for DOI:" doi)
+          [])))
+    (catch Exception e
+      (log-error "OpenAlex fetch references error:" (.getMessage e))
+      [])))
 
 
 ;; ==========================================
