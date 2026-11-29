@@ -6,7 +6,7 @@
     [plumcp.core.api.mcp-server :as ms]
     [plumcp.core.deps.runtime :as rt]
     [scholarly-mcp.api :as api]
-    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords search-papers get-citations get-references search-author analyze-research-trends find-similar-papers retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper]])
+    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords search-papers get-citations get-references search-author analyze-research-trends find-similar-papers retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper inspect-paper-sections]])
   (:import
     (java.io
       ByteArrayOutputStream)
@@ -470,3 +470,51 @@
         (is (string/includes? text "**Peak Year (in window):** 2024 (75 works)"))
         (is (string/includes? text "**arXiv** — 60 works"))
         (is (string/includes? text "**NeurIPS** — 40 works"))))))
+
+
+(def sample-full-paper-text
+  (str "My Great Paper Title\n"
+       "Abstract\n"
+       "We study hybrid retrieval over scientific literature.\n\n"
+       "1. Introduction\n"
+       "Background on scholarly search and citation graphs.\n\n"
+       "2. Methodology\n"
+       "We trained a dense retriever with batch size 64 and AdamW optimizer.\n\n"
+       "3. Limitations\n"
+       "Evaluation was restricted to English open-access preprints.\n\n"
+       "References\n"
+       "[1] Vaswani et al. 2017."))
+
+
+(deftest inspect-paper-sections-test
+  (testing "parse-paper-sections splits paper into ordered sections"
+    (let [sections (api/parse-paper-sections sample-full-paper-text)
+          headings (mapv :heading sections)]
+      (is (= ["Preamble / Header" "Abstract" "1. Introduction" "2. Methodology" "3. Limitations" "References"]
+             headings))
+      (is (string/includes? (:content (nth sections 3)) "AdamW optimizer"))))
+
+  (testing "inspect_paper_sections returns outline, section content, and Lucene passage search"
+    (let [blank-res (inspect-paper-sections {})]
+      (is (= false (:isError blank-res)))
+      (is (string/includes? (-> blank-res :content first :text) "Either 'doi' or 'url' must be provided.")))
+    (with-redefs [api/fetch-openalex-by-doi (constantly mock-paper)
+                  api/download-and-extract-paper (constantly sample-full-paper-text)]
+      (let [outline-res (inspect-paper-sections {:doi "10.1234/mock"})
+            outline-txt (-> outline-res :content first :text)
+            method-res (inspect-paper-sections {:doi "10.1234/mock" :section "method"})
+            method-txt (-> method-res :content first :text)
+            missing-res (inspect-paper-sections {:doi "10.1234/mock" :section "appendix"})
+            missing-txt (-> missing-res :content first :text)
+            search-res (inspect-paper-sections {:url "http://mock.com/paper.pdf" :query "AdamW optimizer batch size"})
+            search-txt (-> search-res :content first :text)]
+        (is (= false (:isError outline-res)))
+        (is (string/includes? outline-txt "# Paper Section Outline"))
+        (is (string/includes? outline-txt "**2. Methodology**"))
+        (is (string/includes? method-txt "## 2. Methodology"))
+        (is (string/includes? method-txt "batch size 64"))
+        (is (not (string/includes? method-txt "Vaswani")))
+        (is (string/includes? missing-txt "# Section Not Found: \"appendix\""))
+        (is (string/includes? search-txt "# Paper Passage Search"))
+        (is (string/includes? search-txt "Section: 2. Methodology"))
+        (is (string/includes? search-txt "AdamW optimizer"))))))

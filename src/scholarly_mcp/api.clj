@@ -569,6 +569,50 @@
       (throw e))))
 
 
+(def ^:private standard-heading-pattern
+  #"^(?i)(?:abstract|introduction|background|related work|prior work|methods|methodology|materials and methods|experimental(?: setup| results)?|results|evaluation|experiments|discussion|limitations|conclusion|conclusions|future work|acknowledg(?:e)?ments|references|bibliography|appendix(?:\s+[A-Z0-9]+)?)$")
+
+
+(defn heading-line?
+  "Return true if a trimmed line looks like an academic paper section heading."
+  [line]
+  (let [trimmed (string/trim (or line ""))]
+    (and (not (string/blank? trimmed))
+         (< (count trimmed) 80)
+         (boolean
+           (or (re-matches #"^(?:[0-9]+(?:\.[0-9]+)*\.?|[IVXLC]+\.)\s+[A-Z].*" trimmed)
+               (re-matches #"^[A-Z][A-Z0-9\s,\.\-\:]{2,59}$" trimmed)
+               (re-matches standard-heading-pattern trimmed))))))
+
+
+(defn parse-paper-sections
+  "Split extracted paper text into ordered {:heading :content} section maps."
+  [text]
+  (if (string/blank? text)
+    []
+    (let [lines (string/split-lines text)
+          {:keys [sections current-heading current-lines]}
+          (reduce (fn [{:keys [sections current-heading current-lines] :as state} raw-line]
+                    (let [line (string/trim raw-line)]
+                      (if (heading-line? line)
+                        (let [body (string/trim (string/join "\n" current-lines))
+                              next-sections (if (or current-heading (not (string/blank? body)))
+                                              (conj sections {:heading (or current-heading "Preamble / Header")
+                                                              :content body})
+                                              sections)]
+                          {:sections next-sections
+                           :current-heading line
+                           :current-lines []})
+                        (update state :current-lines conj raw-line))))
+                  {:sections [] :current-heading nil :current-lines []}
+                  lines)
+          final-body (string/trim (string/join "\n" current-lines))]
+      (cond-> sections
+        (or current-heading (not (string/blank? final-body)))
+        (conj {:heading (or current-heading "Preamble / Header")
+               :content final-body})))))
+
+
 (defn summarize-text-fallback
   "Generate a local fallback layout summary from raw text if no LLM key is configured."
   [text]
@@ -580,10 +624,7 @@
                (subs text (- (count text) 4000))
                "")
         headings (->> clean-lines
-                      (filter (fn [line]
-                                (and (not (string/blank? line))
-                                     (< (count line) 60)
-                                     (re-matches #"^(?:[0-9]+\.?[0-9]*\s+[A-Z].*|[A-Z][A-Z0-9\s,\.\-\:]+)$" line))))
+                      (filter heading-line?)
                       (take 25))]
     (str "## Fallback Document Extraction (No LLM Key Configured)\n\n"
          "Configure `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` in the environment to get automated high-quality summary reports on the server.\n\n"

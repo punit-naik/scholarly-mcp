@@ -553,12 +553,11 @@
       (es/make-text-tool-result-error (str "Error exporting citations: " (.getMessage e))))))
 
 
-(defn extract-keywords
-  "Extract the top keywords from a text snippet using Lucene's StandardAnalyzer."
-  [text max-keywords]
-  (log/info "Extracting up to" max-keywords "keywords from text snippet of size" (count text))
+(defn- analyze-tokens
+  "Tokenize text using Lucene's StandardAnalyzer (stop words removed, lowercased)."
+  [text]
   (if (string/blank? text)
-    ""
+    []
     (let [analyzer (StandardAnalyzer.)
           token-stream (.tokenStream analyzer "field" (StringReader. text))
           term-attr (.addAttribute token-stream CharTermAttribute)]
@@ -567,17 +566,26 @@
         (loop [words []]
           (if (.incrementToken token-stream)
             (recur (conj words (.toString term-attr)))
-            (->> words
-                 (filter #(> (count %) 3))
-                 (frequencies)
-                 (sort-by second >)
-                 (map first)
-                 (take max-keywords)
-                 (string/join " "))))
+            words))
         (finally
           (.end token-stream)
           (.close token-stream)
           (.close analyzer))))))
+
+
+(defn extract-keywords
+  "Extract the top keywords from a text snippet using Lucene's StandardAnalyzer."
+  [text max-keywords]
+  (log/info "Extracting up to" max-keywords "keywords from text snippet of size" (count text))
+  (if (string/blank? text)
+    ""
+    (->> (analyze-tokens text)
+         (filter #(> (count %) 3))
+         (frequencies)
+         (sort-by second >)
+         (map first)
+         (take max-keywords)
+         (string/join " "))))
 
 
 ;; ==========================================
@@ -693,6 +701,21 @@
         nil))))
 
 
+(defn- resolve-paper-url
+  "Resolve an open-access or DOI URL from either an explicit URL or a DOI."
+  [doi url]
+  (cond
+    (not (string/blank? url))
+    url
+
+    (not (string/blank? doi))
+    (let [res (retrieve-full-text {:doi doi})
+          report-text (-> res :content first :text)]
+      (or (when report-text
+            (second (re-find #"\* \*\*OA URL:\*\* \[(https?://[^\]]+)\]" report-text)))
+          (str "https://doi.org/" (clean-doi doi))))))
+
+
 (defn ^{:mcp-name "summarize_paper" :mcp-type :tool} summarize-paper
   "Extract and summarize the text of an academic paper using its DOI or direct URL."
   [{:keys [^{:doc "The DOI of the paper" :type "string"} doi
@@ -706,16 +729,7 @@
         (eg/make-call-tool-result [(eg/make-text-content "Either 'doi' or 'url' must be provided.")]))
 
       :else
-      (let [target-url (cond
-                         (not (string/blank? url))
-                         url
-
-                         (not (string/blank? doi))
-                         (let [res (retrieve-full-text {:doi doi})
-                               report-text (-> res :content first :text)]
-                           (or (when report-text
-                                 (second (re-find #"\* \*\*OA URL:\*\* \[(https?://[^\]]+)\]" report-text)))
-                               (str "https://doi.org/" (clean-doi doi)))))]
+      (let [target-url (resolve-paper-url doi url)]
         (log/info "Resolved target URL for paper summarization:" target-url)
         (if (string/blank? target-url)
           (do
@@ -753,3 +767,158 @@
     (catch Exception e
       (log/error e "Error in summarize-paper tool")
       (es/make-text-tool-result-error (str "Error summarizing paper: " (.getMessage e))))))
+
+
+;; ==========================================
+;; MCP Tool: inspect_paper_sections
+;; ==========================================
+
+(defn- split-long-line
+  "Split a single long line into <= ~700-char chunks at whitespace boundaries."
+  [line max-len]
+  (if (<= (count line) max-len)
+    [line]
+    (loop [words (string/split line #"\s+")
+           curr ""
+           acc []]
+      (if (empty? words)
+        (cond-> acc (not (string/blank? curr)) (conj curr))
+        (let [w (first words)
+              cand (if (string/blank? curr) w (str curr " " w))]
+          (if (and (> (count cand) max-len) (not (string/blank? curr)))
+            (recur words "" (conj acc curr))
+            (recur (rest words) cand acc)))))))
+
+
+(defn- chunk-section-passages
+  "Split a section's text into search-sized passages (~700 chars) preserving line breaks."
+  [heading content]
+  (let [raw-blocks (->> (string/split (or content "") #"\r?\n\s*\r?\n")
+                        (map string/trim)
+                        (remove string/blank?))]
+    (mapcat (fn [block]
+              (if (<= (count block) 800)
+                [{:heading heading :text block}]
+                (let [lines (mapcat #(split-long-line % 700) (string/split-lines block))]
+                  (loop [remaining lines
+                         curr ""
+                         acc []]
+                    (if (empty? remaining)
+                      (cond-> acc
+                        (not (string/blank? curr)) (conj {:heading heading :text (string/trim curr)}))
+                      (let [next-line (first remaining)
+                            candidate (if (string/blank? curr) next-line (str curr "\n" next-line))]
+                        (if (and (> (count candidate) 700) (not (string/blank? curr)))
+                          (recur remaining "" (conj acc {:heading heading :text (string/trim curr)}))
+                          (recur (rest remaining) candidate acc))))))))
+            raw-blocks)))
+
+
+(defn- search-paper-passages
+  "Rank passages across parsed sections using Lucene-tokenized query term overlap."
+  [sections query]
+  (let [q-terms (set (analyze-tokens query))]
+    (if (empty? q-terms)
+      []
+      (->> sections
+           (mapcat #(chunk-section-passages (:heading %) (:content %)))
+           (keep (fn [{:keys [heading text]}]
+                   (let [p-tokens (analyze-tokens text)
+                         hits (filter q-terms p-tokens)
+                         unique-hits (count (set hits))
+                         total-hits (count hits)]
+                     (when (pos? unique-hits)
+                       {:heading heading
+                        :text text
+                        :score (+ (* 3 unique-hits) total-hits)}))))
+           (sort-by :score >)
+           (take 5)))))
+
+
+(defn- format-section-outline
+  "Render a compact Table of Contents for parsed paper sections."
+  [sections]
+  (if (empty? sections)
+    "No structured sections detected."
+    (string/join
+      "\n"
+      (map-indexed
+        (fn [idx {:keys [heading content]}]
+          (let [words (if (string/blank? content) 0 (count (string/split (string/trim content) #"\s+")))
+                preview-raw (-> (or content "")
+                                (string/replace #"\s+" " ")
+                                string/trim)
+                preview (subs preview-raw 0 (min (count preview-raw) 120))]
+            (str (inc idx) ". **" heading "** (~" words " words)"
+                 (when-not (string/blank? preview)
+                   (str " — *" preview (when (> (count preview-raw) 120) "...") "*")))))
+        sections))))
+
+
+(defn ^{:mcp-name "inspect_paper_sections" :mcp-type :tool} inspect-paper-sections
+  "Parse an open-access paper into sections and inspect its outline, a target section, or search passages by keyword without an LLM."
+  [{:keys [^{:doc "The DOI of the paper" :type "string"} doi
+           ^{:doc "Direct URL to PDF or HTML page" :type "string"} url
+           ^{:doc "Optional section name filter (e.g. 'method', 'results', 'limitation', 'conclusion')" :type "string"} section
+           ^{:doc "Optional keyword query to search passages within the paper" :type "string"} query
+           ^{:doc "Maximum characters to return (default 8000)" :type "integer"} max-chars]}]
+  (try
+    (log/info "Calling inspect_paper_sections tool with DOI:" doi "URL:" url "section:" section "query:" query)
+    (if (and (string/blank? doi) (string/blank? url))
+      (do
+        (log/warn "inspect_paper_sections received empty DOI and URL parameters")
+        (eg/make-call-tool-result [(eg/make-text-content "Either 'doi' or 'url' must be provided.")]))
+      (let [target-url (resolve-paper-url doi url)
+            cap (min (max 500 (or max-chars 8000)) 30000)
+            paper-text (api/download-and-extract-paper target-url)
+            sections (api/parse-paper-sections paper-text)
+            scoped-sections (if (string/blank? section)
+                              sections
+                              (let [needle (string/lower-case (string/trim section))]
+                                (filter #(string/includes? (string/lower-case (:heading %)) needle) sections)))
+            report
+            (cond
+              (not (string/blank? query))
+              (let [matches (search-paper-passages scoped-sections query)]
+                (str "# Paper Passage Search: \"" query "\"\n\n"
+                     "* **Source:** " target-url "\n"
+                     (when-not (string/blank? section) (str "* **Section Filter:** " section "\n"))
+                     "\n"
+                     (if (empty? matches)
+                       (str "No passages matched query \"" query "\".\n\n## Available Sections\n\n"
+                            (format-section-outline sections))
+                       (let [body (string/join
+                                    "\n\n---\n\n"
+                                    (map-indexed (fn [idx m]
+                                                   (str "### Match " (inc idx) " (Section: " (:heading m) " | Relevance: " (:score m) ")\n\n"
+                                                        (:text m)))
+                                                 matches))]
+                         (subs body 0 (min (count body) cap))))))
+
+              (not (string/blank? section))
+              (if (empty? scoped-sections)
+                (str "# Section Not Found: \"" section "\"\n\n"
+                     "## Available Sections\n\n"
+                     (format-section-outline sections))
+                (let [joined (string/join
+                               "\n\n---\n\n"
+                               (map (fn [{:keys [heading content]}]
+                                      (str "## " heading "\n\n"
+                                           (if (string/blank? content) "(No text in section)" content)))
+                                    scoped-sections))
+                      truncated? (> (count joined) cap)]
+                  (str "# Extracted Sections matching \"" section "\"\n\n"
+                       (subs joined 0 (min (count joined) cap))
+                       (when truncated? "\n\n*[Truncated to max-chars limit]*"))))
+
+              :else
+              (str "# Paper Section Outline\n\n"
+                   "* **Source:** " target-url "\n"
+                   "* **Total Length:** " (count paper-text) " chars across " (count sections) " sections\n\n"
+                   (format-section-outline sections)
+                   "\n\n> Tip: Call `inspect_paper_sections` again with `section` (e.g. `\"method\"`) or `query` to read targeted content."))]
+        (log/info "inspect_paper_sections completed successfully, sections:" (count sections))
+        (eg/make-call-tool-result [(eg/make-text-content report)])))
+    (catch Exception e
+      (log/error e "Error in inspect-paper-sections tool")
+      (es/make-text-tool-result-error (str "Error inspecting paper sections: " (exception-message e))))))

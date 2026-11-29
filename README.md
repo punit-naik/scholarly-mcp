@@ -21,6 +21,7 @@ The server exposes the following MCP tools to help AI assistants search, analyze
 10. `export_citations`: Retrieves formatted references in BibTeX or RIS formats.
 11. `find_nature_papers_by_abstract`: Recommends related Nature journal publications based on keywords extracted from an abstract.
 12. `summarize_paper`: Reuses `retrieve_full_text` to locate open-access PDFs/HTML, extracting full-text content and generating detailed summaries via the client's native sampling capability or server-side API keys (falling back to structured excerpts if no keys are configured).
+13. `inspect_paper_sections`: Algorithm-first full-text navigator that parses an open-access PDF/HTML paper into sections to return a compact outline, extract a specific section (e.g. Methodology, Limitations), or search passages with Lucene without requiring an LLM call.
 
 ---
 

@@ -97,7 +97,8 @@
             (is (contains? tool-names "find_similar_papers"))
             (is (contains? tool-names "find_nature_papers_by_abstract"))
             (is (contains? tool-names "compare_papers"))
-            (is (contains? tool-names "summarize_paper"))))
+            (is (contains? tool-names "summarize_paper"))
+            (is (contains? tool-names "inspect_paper_sections"))))
 
         ;; 3. Send JSON-RPC tools/call for 'summarize_paper'
         (let [port (start-mock-http-server)
