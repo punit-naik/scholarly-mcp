@@ -59,16 +59,16 @@ This MCP server enables AI assistants (like Claude, ChatGPT, or custom agents) t
 
 To ensure the server is fast, cheap, and lightweight for LLM clients, we adhere to the following principles:
 
-- **Algorithm-First Over LLM-First**: We use deterministic local algorithms and direct REST APIs to process data rather than relying on LLM reasoning (e.g., keyword extraction in `find_nature_papers_by_abstract` is done entirely in Clojure using word-frequency analysis rather than asking the LLM to identify keywords).
-- **Minimal Token Usage**: Returned payloads are concise, aggressively deduplicated, and formatted directly into compact Markdown structures to prevent context window bloat.
-- **Leverage Standard Tools/Libraries**: We use established libraries for HTTP operations, parsing, and data formats instead of delegating formatting tasks to the LLM (e.g., retrieving BibTeX/RIS formatting directly from the DOI registry using HTTP content negotiation).
+* **Algorithm-First Over LLM-First**: We use deterministic local algorithms and direct REST APIs to process data rather than relying on LLM reasoning (e.g., keyword extraction in `find_nature_papers_by_abstract` is done entirely in Clojure using word-frequency analysis rather than asking the LLM to identify keywords).
+* **Minimal Token Usage**: Returned payloads are concise, aggressively deduplicated, and formatted directly into compact Markdown structures to prevent context window bloat.
+* **Leverage Standard Tools/Libraries**: We use established libraries for HTTP operations, parsing, and data formats instead of delegating formatting tasks to the LLM (e.g., retrieving BibTeX/RIS formatting directly from the DOI registry using HTTP content negotiation).
 
 ---
 
 ## Prerequisites
 
-- **Java JDK** (version 21 or higher required)
-- **Leiningen** (Clojure build tool)
+* **Java JDK** (version 21 or higher required)
+* **Leiningen** (Clojure build tool)
 
 ---
 
@@ -77,6 +77,7 @@ To ensure the server is fast, cheap, and lightweight for LLM clients, we adhere 
 To get the most out of the Research MCP Server, you should configure API keys for the academic indexes that require or benefit from authentication.
 
 ### 1. Springer Nature API (`SPRINGER_API_KEY`)
+
 * **Status**: **Required for Springer Nature search**. If not provided, search requests to Springer Nature will be gracefully skipped (returning an empty list) without crashing.
 * **How to Get It**:
   1. Go to the [Springer Nature Developer Portal](https://dev.springernature.com/).
@@ -85,6 +86,7 @@ To get the most out of the Research MCP Server, you should configure API keys fo
 * **Environment Variable**: `SPRINGER_API_KEY`
 
 ### 2. Semantic Scholar API (`SEMANTIC_SCHOLAR_API_KEY`)
+
 * **Status**: **Optional**. The server works without an API key using the public endpoint, but requests will be subject to lower rate limits.
 * **How to Get It**:
   1. Go to the [Semantic Scholar API Page](https://www.semanticscholar.org/product/api).
@@ -92,6 +94,7 @@ To get the most out of the Research MCP Server, you should configure API keys fo
 * **Environment Variable**: `SEMANTIC_SCHOLAR_API_KEY`
 
 ### 3. OpenAlex, Crossref, arXiv, and PubMed
+
 * **Status**: **No API key or account required**. These services use public, open-access endpoints. The server sends polite User-Agent headers (with a contact email) to ensure good performance and compliance with their rate-limiting and courtesy pool guidelines.
 
 ---
@@ -101,27 +104,35 @@ To get the most out of the Research MCP Server, you should configure API keys fo
 There are two ways to test the server: automated unit tests and manual/interactive testing.
 
 ### 1. Automated Unit Tests
+
 To run the automated Clojure unit tests (which do not require network access or API keys):
+
 ```bash
 lein test
 ```
 
 ### 2. Interactive Testing (via MCP Inspector)
+
 The easiest way to test the MCP server tools manually is using the official **MCP Inspector**. This launches a web-based UI where you can interactively invoke tools, see the JSON-RPC traffic, and inspect tool outputs.
 
 Make sure you have Node.js/npx installed, then run:
 
 #### Testing via Leiningen (Development)
+
 ```bash
 SPRINGER_API_KEY="your_key" SEMANTIC_SCHOLAR_API_KEY="your_key" npx @modelcontextprotocol/inspector lein run
 ```
 
 #### Testing via Standalone JAR
+
 1. Compile the project first:
+
    ```bash
    lein uberjar
    ```
+
 2. Run the inspector pointing to the compiled JAR:
+
    ```bash
    SPRINGER_API_KEY="your_key" SEMANTIC_SCHOLAR_API_KEY="your_key" npx @modelcontextprotocol/inspector java -jar target/scholarly-mcp.jar
    ```
@@ -135,6 +146,7 @@ Open the URL printed in the console (usually `http://localhost:5173`) in your br
 To maintain a consistent and clean codebase, this project uses `cljstyle` for formatting.
 
 ### Automated Checks
+
 * **On Commit**: A Git pre-commit hook automatically runs `cljstyle check` on every commit. If any Clojure file does not comply with the formatting rules, the commit will be blocked until the formatting is resolved.
 
 ---
@@ -144,14 +156,17 @@ To maintain a consistent and clean codebase, this project uses `cljstyle` for fo
 The server communicates via standard input/output (stdio). You can install it in any MCP-compatible IDE or client.
 
 ### A. Claude Desktop
+
 Add the server configuration to your `claude_desktop_config.json` file.
 
-#### File Locations:
-- **Linux:** `~/.config/Claude/claude_desktop_config.json`
-- **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
-- **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
+#### File Locations
 
-#### Config Example (Using Leiningen directly):
+* **Linux:** `~/.config/Claude/claude_desktop_config.json`
+* **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
+* **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
+
+#### Config Example (Using Leiningen directly)
+
 ```json
 {
   "mcpServers": {
@@ -168,8 +183,10 @@ Add the server configuration to your `claude_desktop_config.json` file.
 }
 ```
 
-#### Config Example (Using Compiled Standalone JAR - Recommended for performance):
+#### Config Example (Using Compiled Standalone JAR - Recommended for performance)
+
 Ensure you run `lein uberjar` first to compile the JAR.
+
 ```json
 {
   "mcpServers": {
@@ -189,17 +206,22 @@ Ensure you run `lein uberjar` first to compile the JAR.
 ```
 
 ### B. Cursor
+
 To configure the server in Cursor:
+
 1. Go to **Cursor Settings** -> **Features** -> **MCP**.
 2. Click **+ Add New MCP Server**.
 3. Fill in the configuration:
-   - **Name:** `ScholarlyMCP`
-   - **Type:** `command`
-   - **Command:**
+   * **Name:** `ScholarlyMCP`
+   * **Type:** `command`
+   * **Command:**
+
      ```bash
      java -jar /path/to/scholarly-mcp/target/scholarly-mcp.jar
      ```
+
 4. Set Environment Variables for API Keys in the environment configuration of Cursor or your shell before launching Cursor:
+
    ```bash
    export SPRINGER_API_KEY="your_key"
    export SEMANTIC_SCHOLAR_API_KEY="your_key"
@@ -212,6 +234,7 @@ To configure the server in Cursor:
 In addition to using the server inside interactive AI chats (like Claude Desktop or Cursor), you can build wrapper scripts or automated workflows that talk to this MCP server over stdio.
 
 ### 1. Python Automation Example
+
 This script launches the standalone JAR, performs the JSON-RPC initialization handshake, and retrieves search results programmatically:
 
 ```python
@@ -272,6 +295,7 @@ finally:
 ```
 
 ### 2. Node.js CLI Script Example
+
 This Node.js script launches the server and prints the list of available tools:
 
 ```javascript
@@ -331,6 +355,6 @@ Special thanks to the creators of the [plumcp](https://github.com/plumce/plumcp)
 
 Copyright © 2026 [Punit Naik](https://github.com/punit-naik)
 
-This program and the accompanying materials are made available under the terms of the Eclipse Public License 2.0 which is available at http://www.eclipse.org/legal/epl-2.0.
+This program and the accompanying materials are made available under the terms of the Eclipse Public License 2.0 which is available at [http://www.eclipse.org/legal/epl-2.0](http://www.eclipse.org/legal/epl-2.0).
 
-This Source Code may also be made available under the following Secondary Licenses when the conditions for such availability set forth in the Eclipse Public License, v. 2.0 are satisfied: GNU General Public License as published by the Free Software Foundation, either version 2 of the License, or (at your option) any later version, with the GNU Classpath Exception which is available at https://www.gnu.org/software/classpath/license.html.
+This Source Code may also be made available under the following Secondary Licenses when the conditions for such availability set forth in the Eclipse Public License, v. 2.0 are satisfied: GNU General Public License as published by the Free Software Foundation, either version 2 of the License, or (at your option) any later version, with the GNU Classpath Exception which is available at [https://www.gnu.org/software/classpath/license.html](https://www.gnu.org/software/classpath/license.html).
