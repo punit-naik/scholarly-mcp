@@ -6,7 +6,7 @@
     [plumcp.core.api.mcp-server :as ms]
     [plumcp.core.deps.runtime :as rt]
     [scholarly-mcp.api :as api]
-    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords search-papers get-citations get-references search-author find-similar-papers retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper]])
+    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords search-papers get-citations get-references search-author analyze-research-trends find-similar-papers retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper]])
   (:import
     (java.io
       ByteArrayOutputStream)
@@ -429,3 +429,44 @@
         (is (string/includes? text "ImageNet Classification"))
         (is (string/includes? text "## Other Matching Authors"))
         (is (string/includes? text "G. Hinton"))))))
+
+
+(deftest analyze-research-trends-test
+  (testing "fetch-openalex-group-by passes year filter bounds and parses meta.count"
+    (let [seen-params (atom nil)]
+      (with-redefs [http/get (fn [_url opts]
+                               (reset! seen-params (:query-params opts))
+                               {:body "{\"meta\": {\"count\": 420}, \"group_by\": [{\"key\": \"2024\", \"key_display_name\": \"2024\", \"count\": 120}]}"})]
+        (let [res (api/fetch-openalex-group-by "graph rag" "publication_year" 2020 2025)]
+          (is (= 420 (:total res)))
+          (is (= 1 (count (:groups res))))
+          (is (= "from_publication_date:2020-01-01,to_publication_date:2025-12-31" (:filter @seen-params)))))))
+
+  (testing "analyze_research_trends formats yearly sparklines, OA percentage, and top venues"
+    (let [blank-res (analyze-research-trends {:query ""})]
+      (is (= false (:isError blank-res)))
+      (is (string/includes? (-> blank-res :content first :text) "Query cannot be empty.")))
+    (with-redefs [api/fetch-openalex-group-by
+                  (fn [_query group-by & _bounds]
+                    (case group-by
+                      "publication_year"
+                      {:total 100
+                       :groups [{:key "2023" :key_display_name "2023" :count 25}
+                                {:key "2024" :key_display_name "2024" :count 75}]}
+                      "primary_location.source.id"
+                      {:total 100
+                       :groups [{:key "S1" :key_display_name "NeurIPS" :count 40}
+                                {:key "S2" :key_display_name "arXiv" :count 60}]}
+                      "open_access.is_oa"
+                      {:total 100
+                       :groups [{:key "true" :key_display_name "true" :count 65}
+                                {:key "false" :key_display_name "false" :count 35}]}))]
+      (let [res (analyze-research-trends {:query "retrieval augmented generation" :year-from 2023 :year-to 2024})
+            text (-> res :content first :text)]
+        (is (= false (:isError res)))
+        (is (string/includes? text "# Research Trends: retrieval augmented generation (2023–2024)"))
+        (is (string/includes? text "**Total Matching Works:** 100"))
+        (is (string/includes? text "**Open Access Share:** 65 / 100 (65.0%)"))
+        (is (string/includes? text "**Peak Year (in window):** 2024 (75 works)"))
+        (is (string/includes? text "**arXiv** — 60 works"))
+        (is (string/includes? text "**NeurIPS** — 40 works"))))))

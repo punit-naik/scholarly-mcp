@@ -13,13 +13,14 @@ The server exposes the following MCP tools to help AI assistants search, analyze
 2. `get_citations`: Fetches works citing a specific paper by DOI (via OpenAlex).
 3. `get_references`: Fetches foundational works referenced (cited) by a specific paper by DOI (via OpenAlex).
 4. `search_author`: Looks up an academic author's profile (affiliations, ORCID, h-index, citation metrics, topics) and top-cited works via OpenAlex.
-5. `find_similar_papers`: Recommends related papers for a given DOI using Semantic Scholar's recommendations API.
-6. `retrieve_full_text`: Looks up metadata and retrieves Open Access (OA) download links.
-7. `compare_papers`: Generates a side-by-side Markdown comparison table and abstracts summary for multiple DOIs.
-8. `build_literature_review`: Synthesizes search results, grouping them by publication venue.
-9. `export_citations`: Retrieves formatted references in BibTeX or RIS formats.
-10. `find_nature_papers_by_abstract`: Recommends related Nature journal publications based on keywords extracted from an abstract.
-11. `summarize_paper`: Reuses `retrieve_full_text` to locate open-access PDFs/HTML, extracting full-text content and generating detailed summaries via the client's native sampling capability or server-side API keys (falling back to structured excerpts if no keys are configured).
+5. `analyze_research_trends`: Analyzes publication velocity over time (with ASCII sparklines), Open Access share, and top venues for a topic via OpenAlex `group_by` aggregations.
+6. `find_similar_papers`: Recommends related papers for a given DOI using Semantic Scholar's recommendations API.
+7. `retrieve_full_text`: Looks up metadata and retrieves Open Access (OA) download links.
+8. `compare_papers`: Generates a side-by-side Markdown comparison table and abstracts summary for multiple DOIs.
+9. `build_literature_review`: Synthesizes search results, grouping them by publication venue.
+10. `export_citations`: Retrieves formatted references in BibTeX or RIS formats.
+11. `find_nature_papers_by_abstract`: Recommends related Nature journal publications based on keywords extracted from an abstract.
+12. `summarize_paper`: Reuses `retrieve_full_text` to locate open-access PDFs/HTML, extracting full-text content and generating detailed summaries via the client's native sampling capability or server-side API keys (falling back to structured excerpts if no keys are configured).
 
 ---
 

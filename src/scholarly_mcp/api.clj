@@ -217,6 +217,27 @@
       [])))
 
 
+(defn fetch-openalex-group-by
+  "Query OpenAlex /works with a group_by aggregation field and optional year bounds."
+  [query group-by & [year-from year-to]]
+  (try
+    (log/info "Fetching OpenAlex group_by" group-by "for query:" query)
+    (let [filters (cond-> []
+                    year-from (conj (str "from_publication_date:" year-from "-01-01"))
+                    year-to (conj (str "to_publication_date:" year-to "-12-31")))
+          params (cond-> {:search query
+                          :group_by group-by}
+                   (seq filters) (assoc :filter (string/join "," filters)))
+          resp (http/get "https://api.openalex.org/works" {:headers default-headers
+                                                           :query-params params})
+          body (safe-json-parse (:body resp))]
+      {:total (or (get-in body [:meta :count]) 0)
+       :groups (or (:group_by body) [])})
+    (catch Exception e
+      (log-error "OpenAlex group_by error:" (.getMessage e))
+      {:total 0 :groups []})))
+
+
 ;; ==========================================
 ;; Semantic Scholar API
 ;; ==========================================

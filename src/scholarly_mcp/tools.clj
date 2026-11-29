@@ -300,6 +300,83 @@
 
 
 ;; ==========================================
+;; MCP Tool: analyze_research_trends
+;; ==========================================
+
+(defn- format-year-trend-lines
+  "Format sorted OpenAlex publication_year buckets into an ASCII bar chart."
+  [year-groups]
+  (let [parsed (->> year-groups
+                    (keep (fn [g]
+                            (when-let [y (some->> (or (:key_display_name g) (:key g))
+                                                  str
+                                                  (re-find #"\d{4}")
+                                                  Integer/parseInt)]
+                              {:year y :count (or (:count g) 0)})))
+                    (sort-by :year)
+                    (take-last 12))
+        max-cnt (apply max 1 (map :count parsed))]
+    (if (empty? parsed)
+      "No yearly publication data available."
+      (let [bars (map (fn [{:keys [year count]}]
+                        (let [bar-len (max 1 (int (Math/round (* 20.0 (/ (double count) max-cnt)))))]
+                          (str year " | " (format "%6d" count) " | " (apply str (repeat bar-len "#")))))
+                      parsed)
+            peak (apply max-key :count parsed)]
+        (str "```text\n"
+             (string/join "\n" bars)
+             "\n```\n"
+             "* **Peak Year (in window):** " (:year peak) " (" (:count peak) " works)\n")))))
+
+
+(defn ^{:mcp-name "analyze_research_trends" :mcp-type :tool} analyze-research-trends
+  "Analyze publication velocity, open-access ratio, and top venues for a research topic via OpenAlex."
+  [{:keys [^{:doc "Research topic / search query" :type "string"} query
+           ^{:doc "Optional start year (inclusive, e.g. 2018)" :type "integer"} year-from
+           ^{:doc "Optional end year (inclusive, e.g. 2026)" :type "integer"} year-to]}]
+  (try
+    (log/info "Calling analyze_research_trends tool for query:" query)
+    (if (string/blank? query)
+      (do
+        (log/warn "analyze_research_trends tool received empty query")
+        (eg/make-call-tool-result [(eg/make-text-content "Query cannot be empty.")]))
+      (let [f-years (future (api/fetch-openalex-group-by query "publication_year" year-from year-to))
+            f-venues (future (api/fetch-openalex-group-by query "primary_location.source.id" year-from year-to))
+            f-oa (future (api/fetch-openalex-group-by query "open_access.is_oa" year-from year-to))
+            {:keys [total groups]} @f-years
+            year-groups groups
+            venue-groups (->> (:groups @f-venues)
+                              (remove #(string/blank? (:key_display_name %)))
+                              (sort-by #(or (:count %) 0) >)
+                              (take 8))
+            oa-groups (:groups @f-oa)
+            oa-count (reduce + 0 (map :count (filter #(contains? #{"true" true} (:key %)) oa-groups)))
+            oa-pct (if (pos? total) (format "%.1f%%" (* 100.0 (/ (double oa-count) total))) "0.0%")
+            window-label (cond
+                           (and year-from year-to) (str " (" year-from "–" year-to ")")
+                           year-from (str " (" year-from "+)")
+                           year-to (str " (up to " year-to ")")
+                           :else "")
+            venues-md (if (empty? venue-groups)
+                        "No venue breakdown available."
+                        (string/join "\n" (map-indexed (fn [idx v]
+                                                         (str (inc idx) ". **" (:key_display_name v) "** — " (:count v) " works"))
+                                                       venue-groups)))
+            report (str "# Research Trends: " query window-label "\n\n"
+                        "* **Total Matching Works:** " total "\n"
+                        "* **Open Access Share:** " oa-count " / " total " (" oa-pct ")\n\n"
+                        "## Yearly Publication Volume\n\n"
+                        (format-year-trend-lines year-groups)
+                        "\n## Top Publishing Venues\n\n"
+                        venues-md "\n")]
+        (log/info "analyze_research_trends completed successfully, total works:" total)
+        (eg/make-call-tool-result [(eg/make-text-content report)])))
+    (catch Exception e
+      (log/error e "Error in analyze-research-trends tool")
+      (es/make-text-tool-result-error (str "Error analyzing research trends: " (exception-message e))))))
+
+
+;; ==========================================
 ;; MCP Tool: find_similar_papers
 ;; ==========================================
 
