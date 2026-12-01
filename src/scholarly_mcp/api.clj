@@ -8,9 +8,25 @@
     [clojure.xml :as xml])
   (:import
     (java.io
-      ByteArrayInputStream)
+      ByteArrayInputStream
+      IOException)
+    (java.time
+      Instant
+      LocalDate
+      OffsetDateTime
+      Year
+      YearMonth
+      ZonedDateTime)
+    (java.time.format
+      DateTimeFormatter
+      DateTimeFormatterBuilder
+      DateTimeParseException)
+    (java.util
+      Locale)
     (org.apache.pdfbox.pdmodel
       PDDocument)
+    (org.apache.pdfbox.pdmodel.encryption
+      InvalidPasswordException)
     (org.apache.pdfbox.text
       PDFTextStripper)
     (org.jsoup
@@ -48,6 +64,140 @@
 
 
 ;; ==========================================
+;; HTTP Resilience (Exponential Backoff on 429)
+;; ==========================================
+
+(def ^:dynamic *retry-delays-ms*
+  "Exponential backoff intervals in milliseconds for HTTP 429 rate-limit retries."
+  [1000 2000 4000])
+
+
+(defn retry-sleep
+  "Sleep for the given number of milliseconds (extracted for testability)."
+  [ms]
+  (Thread/sleep (long ms)))
+
+
+(defn- parse-retry-after-ms
+  "Parse an HTTP Retry-After header (in seconds) into milliseconds, bounded to 30s."
+  [headers default-ms]
+  (let [raw (or (get headers "retry-after")
+                (get headers "Retry-After")
+                (get headers :retry-after))]
+    (if-let [secs (when raw
+                    (try
+                      (Long/parseLong (string/trim (str raw)))
+                      (catch NumberFormatException _ nil)))]
+      (min (max 0 (* secs 1000)) 30000)
+      default-ms)))
+
+
+(defn with-rate-limit-retry
+  "Execute an HTTP request thunk, retrying with exponential backoff when HTTP 429 is encountered."
+  [url request-fn]
+  (let [delays *retry-delays-ms*
+        max-retries (count delays)]
+    (loop [attempt 0]
+      (let [outcome (try
+                      {:resp (request-fn)}
+                      (catch Exception e
+                        {:err e}))]
+        (if-let [resp (:resp outcome)]
+          (if (and (= 429 (:status resp)) (< attempt max-retries))
+            (let [delay-ms (parse-retry-after-ms (:headers resp) (nth delays attempt))]
+              (log/warn "Rate limited (HTTP 429) calling" url "- retrying in" delay-ms "ms (attempt" (inc attempt) "of" max-retries ")")
+              (retry-sleep delay-ms)
+              (recur (inc attempt)))
+            (if (= 429 (:status resp))
+              (throw (ex-info (str "Rate limit exceeded (HTTP 429) for " url)
+                              {:status 429 :url url :headers (:headers resp)}))
+              resp))
+          (let [e (:err outcome)
+                data (ex-data e)]
+            (if (and (= 429 (:status data)) (< attempt max-retries))
+              (let [delay-ms (parse-retry-after-ms (:headers data) (nth delays attempt))]
+                (log/warn "Rate limited (HTTP 429) calling" url "- retrying in" delay-ms "ms (attempt" (inc attempt) "of" max-retries ")")
+                (retry-sleep delay-ms)
+                (recur (inc attempt)))
+              (throw e))))))))
+
+
+(defn http-get-with-retry
+  "Perform an HTTP GET request with automatic HTTP 429 exponential backoff."
+  [url opts]
+  (with-rate-limit-retry url #(http/get url opts)))
+
+
+(defn http-post-with-retry
+  "Perform an HTTP POST request with automatic HTTP 429 exponential backoff."
+  [url opts]
+  (with-rate-limit-retry url #(http/post url opts)))
+
+
+;; ==========================================
+;; Robust Date / Year Parsing
+;; ==========================================
+
+(defn- ci-formatter
+  "Build a case-insensitive English DateTimeFormatter for the given pattern."
+  [pattern]
+  (-> (DateTimeFormatterBuilder.)
+      (.parseCaseInsensitive)
+      (.appendPattern pattern)
+      (.toFormatter Locale/ENGLISH)))
+
+
+(def ^:private year-parsers
+  "Ordered list of [format-label parser-fn] pairs using java.time."
+  [["java.time.Year (yyyy)" #(-> (Year/parse %) .getValue)]
+   ["java.time.YearMonth (yyyy-MM)" #(-> (YearMonth/parse %) .getYear)]
+   ["java.time.LocalDate (ISO_LOCAL_DATE)" #(-> (LocalDate/parse % DateTimeFormatter/ISO_LOCAL_DATE) .getYear)]
+   ["java.time.OffsetDateTime (ISO_OFFSET_DATE_TIME)" #(-> (OffsetDateTime/parse % DateTimeFormatter/ISO_OFFSET_DATE_TIME) .getYear)]
+   ["java.time.ZonedDateTime (ISO_ZONED_DATE_TIME)" #(-> (ZonedDateTime/parse % DateTimeFormatter/ISO_ZONED_DATE_TIME) .getYear)]
+   ["java.time.Instant" #(-> (Instant/parse %) (.atZone (java.time.ZoneOffset/UTC)) .getYear)]
+   ["java.time.LocalDate (dd-MM-yyyy)" #(-> (LocalDate/parse % (ci-formatter "dd-MM-yyyy")) .getYear)]
+   ["java.time.LocalDate (yyyy/MM/dd)" #(-> (LocalDate/parse % (ci-formatter "yyyy/MM/dd")) .getYear)]
+   ["java.time.LocalDate (yyyy MMM d)" #(-> (LocalDate/parse % (ci-formatter "yyyy MMM d")) .getYear)]
+   ["java.time.LocalDate (d MMM yyyy)" #(-> (LocalDate/parse % (ci-formatter "d MMM yyyy")) .getYear)]
+   ["java.time.LocalDate (MMMM d, yyyy)" #(-> (LocalDate/parse % (ci-formatter "MMMM d, yyyy")) .getYear)]
+   ["java.time.YearMonth (yyyy MMM)" #(-> (YearMonth/parse % (ci-formatter "yyyy MMM")) .getYear)]
+   ["java.time.YearMonth (MMM yyyy)" #(-> (YearMonth/parse % (ci-formatter "MMM yyyy")) .getYear)]
+   ["java.time.YearMonth (MMMM yyyy)" #(-> (YearMonth/parse % (ci-formatter "MMMM yyyy")) .getYear)]])
+
+
+(defn parse-year
+  "Parse a 4-digit publication year from heterogeneous API date strings or numbers using java.time,
+  falling back to regex only when structured parsers do not match."
+  [date-val]
+  (cond
+    (nil? date-val)
+    nil
+
+    (number? date-val)
+    (let [y (int date-val)]
+      (when (<= 1000 y 9999)
+        (log/debug "Parsed year" y "from numeric input using format: number")
+        y))
+
+    :else
+    (let [s (string/trim (str date-val))]
+      (when-not (string/blank? s)
+        (or (some (fn [[fmt-name parser]]
+                    (try
+                      (let [y (int (parser s))]
+                        (when (<= 1000 y 9999)
+                          (log/debug "Parsed year" y "from" (pr-str s) "using format:" fmt-name)
+                          y))
+                      (catch DateTimeParseException _ nil)
+                      (catch Exception _ nil)))
+                  year-parsers)
+            (when-let [match (re-find #"(?<!\d)(?:1[0-9]{3}|20[0-9]{2})(?!\d)" s)]
+              (let [y (Integer/parseInt match)]
+                (log/debug "Parsed year" y "from" (pr-str s) "using format: regex-fallback")
+                y)))))))
+
+
+;; ==========================================
 ;; OpenAlex API
 ;; ==========================================
 
@@ -69,7 +219,8 @@
    :id (:id item)
    :title (:title item)
    :doi (:doi item)
-   :year (:publication_year item)
+   :year (or (parse-year (:publication_year item))
+             (parse-year (:publication_date item)))
    :authors (map #(get-in % [:author :display_name]) (:authorships item))
    :venue (get-in item [:primary_location :source :display_name])
    :abstract (reconstruct-abstract (:abstract_inverted_index item))
@@ -84,10 +235,10 @@
   (try
     (log/info "Searching OpenAlex for query:" query)
     (let [url "https://api.openalex.org/works"
-          resp (http/get url {:headers default-headers
-                              :query-params (merge {:search query
-                                                    :per_page (or page-size 10)}
-                                                   (or extra-query-params {}))})
+          resp (http-get-with-retry url {:headers default-headers
+                                         :query-params (merge {:search query
+                                                               :per_page (or page-size 10)}
+                                                              (or extra-query-params {}))})
           body (safe-json-parse (:body resp))
           results (map openalex-item->paper (:results body))]
       (log/info "OpenAlex query returned" (count results) "results")
@@ -104,7 +255,7 @@
     (log/info "Fetching OpenAlex metadata for DOI:" doi)
     (let [clean-doi (string/replace doi #"https?://(dx\.)?doi\.org/" "")
           url (str "https://api.openalex.org/works/https://doi.org/" clean-doi)
-          resp (http/get url {:headers default-headers})
+          resp (http-get-with-retry url {:headers default-headers})
           item (safe-json-parse (:body resp))]
       (if item
         (do
@@ -118,6 +269,16 @@
       nil)))
 
 
+(defn fetch-openalex-citations
+  "Fetch works citing a specific DOI via OpenAlex."
+  [clean-doi & [limit]]
+  (let [url (str "https://api.openalex.org/works?filter=cites:https://doi.org/" clean-doi)
+        resp (http-get-with-retry url {:headers default-headers
+                                       :query-params {:per_page (or limit 10)}})
+        body (safe-json-parse (:body resp))]
+    (map openalex-item->paper (:results body))))
+
+
 (defn fetch-openalex-references
   "Fetch papers referenced (cited) by a given DOI via OpenAlex."
   [doi & [limit]]
@@ -125,7 +286,7 @@
     (log/info "Fetching OpenAlex references for DOI:" doi)
     (let [clean-doi (string/replace doi #"https?://(dx\.)?doi\.org/" "")
           work-url (str "https://api.openalex.org/works/https://doi.org/" clean-doi)
-          work-resp (http/get work-url {:headers default-headers})
+          work-resp (http-get-with-retry work-url {:headers default-headers})
           work (safe-json-parse (:body work-resp))
           ref-urls (or (:referenced_works work) [])
           max-refs (min (or limit 15) 50)
@@ -135,10 +296,10 @@
                        (take max-refs))]
       (if (seq ref-ids)
         (let [batch-url "https://api.openalex.org/works"
-              batch-resp (http/get batch-url {:headers default-headers
-                                              :query-params {:filter (str "ids.openalex:" (string/join "|" ref-ids))
-                                                             :per_page (count ref-ids)
-                                                             :sort "cited_by_count:desc"}})
+              batch-resp (http-get-with-retry batch-url {:headers default-headers
+                                                         :query-params {:filter (str "ids.openalex:" (string/join "|" ref-ids))
+                                                                        :per_page (count ref-ids)
+                                                                        :sort "cited_by_count:desc"}})
               batch-body (safe-json-parse (:body batch-resp))
               results (map openalex-item->paper (:results batch-body))]
           (log/info "OpenAlex references query returned" (count results) "works")
@@ -183,15 +344,15 @@
                        orcid-match (str "https://api.openalex.org/authors/https://orcid.org/" orcid-match)
                        id-match (str "https://api.openalex.org/authors/" id-match))]
       (if direct-url
-        (let [resp (http/get direct-url {:headers default-headers})
+        (let [resp (http-get-with-retry direct-url {:headers default-headers})
               author (safe-json-parse (:body resp))]
           (if (:id author)
             [(openalex-author->map author)]
             []))
         (let [url "https://api.openalex.org/authors"
-              resp (http/get url {:headers default-headers
-                                  :query-params {:search trimmed
-                                                 :per_page 5}})
+              resp (http-get-with-retry url {:headers default-headers
+                                             :query-params {:search trimmed
+                                                            :per_page 5}})
               body (safe-json-parse (:body resp))]
           (mapv openalex-author->map (:results body)))))
     (catch Exception e
@@ -206,10 +367,10 @@
     (log/info "Fetching works for OpenAlex author:" author-id)
     (let [short-id (last (string/split (str author-id) #"/"))
           url "https://api.openalex.org/works"
-          resp (http/get url {:headers default-headers
-                              :query-params {:filter (str "authorships.author.id:" short-id)
-                                             :sort "cited_by_count:desc"
-                                             :per_page (min (or limit 10) 25)}})
+          resp (http-get-with-retry url {:headers default-headers
+                                         :query-params {:filter (str "authorships.author.id:" short-id)
+                                                        :sort "cited_by_count:desc"
+                                                        :per_page (min (or limit 10) 25)}})
           body (safe-json-parse (:body resp))]
       (map openalex-item->paper (:results body)))
     (catch Exception e
@@ -228,8 +389,8 @@
           params (cond-> {:search query
                           :group_by group-by}
                    (seq filters) (assoc :filter (string/join "," filters)))
-          resp (http/get "https://api.openalex.org/works" {:headers default-headers
-                                                           :query-params params})
+          resp (http-get-with-retry "https://api.openalex.org/works" {:headers default-headers
+                                                                      :query-params params})
           body (safe-json-parse (:body resp))]
       {:total (or (get-in body [:meta :count]) 0)
        :groups (or (:group_by body) [])})
@@ -252,17 +413,17 @@
           headers (if api-key
                     (assoc default-headers "x-api-key" api-key)
                     default-headers)
-          resp (http/get url {:headers headers
-                              :query-params {:query query
-                                             :limit (or page-size 10)
-                                             :fields "title,authors,year,externalIds,citationCount,abstract,url,venue"}})
+          resp (http-get-with-retry url {:headers headers
+                                         :query-params {:query query
+                                                        :limit (or page-size 10)
+                                                        :fields "title,authors,year,externalIds,citationCount,abstract,url,venue"}})
           body (safe-json-parse (:body resp))
           results (map (fn [item]
                          {:source "Semantic Scholar"
                           :id (:paperId item)
                           :title (:title item)
                           :doi (get-in item [:externalIds :DOI])
-                          :year (:year item)
+                          :year (parse-year (:year item))
                           :authors (map :name (:authors item))
                           :venue (:venue item)
                           :abstract (:abstract item)
@@ -286,16 +447,16 @@
           headers (if api-key
                     (assoc default-headers "x-api-key" api-key)
                     default-headers)
-          resp (http/get url {:headers headers
-                              :query-params {:limit 10
-                                             :fields "title,authors,year,externalIds,citationCount,abstract,url,venue"}})
+          resp (http-get-with-retry url {:headers headers
+                                         :query-params {:limit 10
+                                                        :fields "title,authors,year,externalIds,citationCount,abstract,url,venue"}})
           body (safe-json-parse (:body resp))
           results (map (fn [item]
                          {:source "Semantic Scholar"
                           :id (:paperId item)
                           :title (:title item)
                           :doi (get-in item [:externalIds :DOI])
-                          :year (:year item)
+                          :year (parse-year (:year item))
                           :authors (map :name (:authors item))
                           :venue (:venue item)
                           :abstract (:abstract item)
@@ -319,16 +480,18 @@
   (try
     (log/info "Searching Crossref for query:" query)
     (let [url "https://api.crossref.org/works"
-          resp (http/get url {:headers default-headers
-                              :query-params {:query query
-                                             :rows (or page-size 10)}})
+          resp (http-get-with-retry url {:headers default-headers
+                                         :query-params {:query query
+                                                        :rows (or page-size 10)}})
           body (safe-json-parse (:body resp))
           results (map (fn [item]
                          {:source "Crossref"
                           :id (:DOI item)
                           :title (first (:title item))
                           :doi (:DOI item)
-                          :year (get-in item [:created :date-parts 0 0])
+                          :year (or (parse-year (get-in item [:published :date-parts 0 0]))
+                                    (parse-year (get-in item [:issued :date-parts 0 0]))
+                                    (parse-year (get-in item [:created :date-parts 0 0])))
                           :authors (map (fn [author]
                                           (str (:given author) " " (:family author)))
                                         (:author item))
@@ -349,8 +512,8 @@
     (log/info "Fetching citation format" format-mime "for DOI:" doi)
     (let [clean-doi (string/replace doi #"https?://(dx\.)?doi\.org/" "")
           url (str "https://doi.org/" clean-doi)
-          resp (http/get url {:headers (assoc default-headers "Accept" format-mime)
-                              :follow-redirects true})]
+          resp (http-get-with-retry url {:headers (assoc default-headers "Accept" format-mime)
+                                         :follow-redirects true})]
       (:body resp))
     (catch Exception e
       (log/error e "Error fetching citation format")
@@ -391,21 +554,20 @@
   (try
     (log/info "Searching arXiv for query:" query)
     (let [url "https://export.arxiv.org/api/query"
-          resp (http/get url {:headers default-headers
-                              :query-params {:search_query (str "all:" query)
-                                             :max_results (or page-size 10)}})
+          resp (http-get-with-retry url {:headers default-headers
+                                         :query-params {:search_query (str "all:" query)
+                                                        :max_results (or page-size 10)}})
           entries (parse-arxiv-xml (:body resp))
           results (map (fn [entry]
                          (let [id (extract-child-content entry :id)
                                title (extract-child-content entry :title)
                                summary (extract-child-content entry :summary)
-                               published (extract-child-content entry :published)
-                               year (when published (subs published 0 4))]
+                               published (extract-child-content entry :published)]
                            {:source "arXiv"
                             :id id
                             :title (when title (string/trim (string/replace title #"\n" " ")))
                             :doi nil
-                            :year (when year (Integer/parseInt year))
+                            :year (parse-year published)
                             :authors (extract-authors entry)
                             :venue "arXiv"
                             :abstract (when summary (string/trim (string/replace summary #"\n" " ")))
@@ -431,19 +593,19 @@
   (try
     (log/info "Searching PubMed for query:" query)
     (let [search-url "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
-          search-resp (http/get search-url {:headers default-headers
-                                            :query-params {:db "pubmed"
-                                                           :term query
-                                                           :retmode "json"
-                                                           :retmax (or page-size 10)}})
+          search-resp (http-get-with-retry search-url {:headers default-headers
+                                                       :query-params {:db "pubmed"
+                                                                      :term query
+                                                                      :retmode "json"
+                                                                      :retmax (or page-size 10)}})
           search-body (safe-json-parse (:body search-resp))
           ids (get-in search-body [:esearchresult :idlist])]
       (if (seq ids)
         (let [summary-url "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
-              summary-resp (http/get summary-url {:headers default-headers
-                                                  :query-params {:db "pubmed"
-                                                                 :id (string/join "," ids)
-                                                                 :retmode "json"}})
+              summary-resp (http-get-with-retry summary-url {:headers default-headers
+                                                             :query-params {:db "pubmed"
+                                                                            :id (string/join "," ids)
+                                                                            :retmode "json"}})
               summary-body (safe-json-parse (:body summary-resp))
               results (get-in summary-body [:result])
               parsed (keep (fn [id]
@@ -456,7 +618,7 @@
                                                       (when (= (:idtype articleid) "doi")
                                                         (:value articleid)))
                                                     (:articleids doc)))
-                                  :year (when (:pubdate doc) (subs (:pubdate doc) 0 4))
+                                  :year (parse-year (:pubdate doc))
                                   :authors (map :name (:authors doc))
                                   :venue (:source doc)
                                   :abstract nil ; esummary does not contain full abstract
@@ -484,17 +646,17 @@
     (try
       (log/info "Searching Springer Nature for query:" query)
       (let [url "https://api.springernature.com/metadata/v1/json"
-            resp (http/get url {:headers default-headers
-                                :query-params {:q query
-                                               :api_key api-key
-                                               :p (or page-size 10)}})
+            resp (http-get-with-retry url {:headers default-headers
+                                           :query-params {:q query
+                                                          :api_key api-key
+                                                          :p (or page-size 10)}})
             body (safe-json-parse (:body resp))
             results (map (fn [item]
                            {:source "Springer Nature"
                             :id (:doi item)
                             :title (:title item)
                             :doi (:doi item)
-                            :year (when (:publicationDate item) (subs (:publicationDate item) 0 4))
+                            :year (parse-year (:publicationDate item))
                             :authors (map :creator (:creators item))
                             :venue (:publicationName item)
                             :abstract (:abstract item)
@@ -516,16 +678,35 @@
 ;; ==========================================
 
 (defn extract-pdf-text
-  "Extract text content from raw PDF bytes using Apache PDFBox."
+  "Extract text content from raw PDF bytes using Apache PDFBox, handling encrypted and corrupt files."
   [bytes]
+  (when (or (nil? bytes) (zero? (count ^bytes bytes)))
+    (throw (ex-info "PDF response is empty (0 bytes)" {:type :pdf-empty})))
   (try
     (log/info "Extracting text from PDF document using PDFBox")
-    (with-open [doc (PDDocument/load bytes)]
+    (with-open [doc (PDDocument/load ^bytes bytes)]
+      (when (.isEncrypted doc)
+        (throw (ex-info "PDF is password-protected or encrypted and cannot be extracted"
+                        {:type :pdf-encrypted})))
       (let [stripper (PDFTextStripper.)]
         (.getText stripper doc)))
+    (catch InvalidPasswordException e
+      (log/warn "PDF extraction blocked: password-protected or encrypted PDF -" (.getMessage e))
+      (throw (ex-info (str "PDF is password-protected or encrypted: " (.getMessage e))
+                      {:type :pdf-encrypted}
+                      e)))
+    (catch clojure.lang.ExceptionInfo e
+      (throw e))
+    (catch IOException e
+      (log/warn "PDF extraction failed due to malformed or corrupted PDF:" (.getMessage e))
+      (throw (ex-info (str "PDF appears malformed or corrupted: " (.getMessage e))
+                      {:type :pdf-corrupt}
+                      e)))
     (catch Exception e
       (log-error "Failed to parse PDF using PDFBox:" (.getMessage e))
-      (throw e))))
+      (throw (ex-info (str "PDF extraction failed: " (.getMessage e))
+                      {:type :pdf-error}
+                      e)))))
 
 
 (defn extract-html-text
@@ -545,11 +726,11 @@
   [url]
   (try
     (log/info "Downloading paper from URL:" url)
-    (let [resp (http/get url {:headers default-headers
-                              :as :byte-array
-                              :conn-timeout 15000
-                              :socket-timeout 15000
-                              :follow-redirects true})
+    (let [resp (http-get-with-retry url {:headers default-headers
+                                         :as :byte-array
+                                         :conn-timeout 15000
+                                         :socket-timeout 15000
+                                         :follow-redirects true})
           content-type (get-in resp [:headers "content-type"] "")
           content-type-lower (string/lower-case (or content-type ""))
           bytes (:body resp)]

@@ -1,7 +1,6 @@
 (ns scholarly-mcp.tools
   "Exposed MCP tool implementation handlers for the scholarly server."
   (:require
-    [clj-http.client :as http]
     [clojure.string :as string]
     [clojure.tools.logging :as log]
     [plumcp.core.api.entity-support :as es]
@@ -13,7 +12,12 @@
     [scholarly-mcp.llm-api :as llm])
   (:import
     (java.io
+      IOException
       StringReader)
+    (java.net
+      ConnectException
+      SocketTimeoutException
+      UnknownHostException)
     (org.apache.lucene.analysis.standard
       StandardAnalyzer)
     (org.apache.lucene.analysis.tokenattributes
@@ -21,7 +25,7 @@
 
 
 ;; ==========================================
-;; Utility Functions for Deduplication & Formatting
+;; Utility Functions for Validation, SOT & Formatting
 ;; ==========================================
 
 (defn clean-doi
@@ -31,6 +35,40 @@
     (-> (string/lower-case doi)
         (string/replace #"https?://(dx\.)?doi\.org/" "")
         (string/trim))))
+
+
+(defn valid-doi?
+  "Return true if the input normalizes to a valid DOI syntax (10.<4-9 digits>/<suffix>)."
+  [doi]
+  (let [cleaned (clean-doi doi)]
+    (boolean (and cleaned (re-matches #"^10\.\d{4,9}/[^\s]+$" cleaned)))))
+
+
+(defn valid-semantic-scholar-id?
+  "Return true if the input matches a Semantic Scholar paper ID format (40-char SHA or typed prefix)."
+  [id]
+  (let [trimmed (some-> id string/trim)]
+    (boolean
+      (and (not (string/blank? trimmed))
+           (or (re-matches #"^[0-9a-fA-F]{40}$" trimmed)
+               (re-matches #"^(?i)(?:CorpusId:\d+|arXiv:[^\s]+|PMID:\d+|PMCID:PMC\d+|ACL:[^\s]+|MAG:\d+|URL:https?://\S+)$" trimmed))))))
+
+
+(defn- parse-and-validate-dois
+  "Split comma-separated DOIs and partition them into :valid and :invalid sequences."
+  [dois]
+  (let [items (->> (string/split (or dois "") #",")
+                   (map string/trim)
+                   (remove string/blank?))]
+    {:valid (filterv valid-doi? items)
+     :invalid (vec (remove valid-doi? items))}))
+
+
+(defn- invalid-doi-error
+  "Build a standardized MCP error result for an invalid DOI string."
+  [doi]
+  (es/make-text-tool-result-error
+    (str "Invalid DOI format: '" doi "'. Expected format like '10.1038/nature12373'.")))
 
 
 (defn clean-title
@@ -43,24 +81,53 @@
 
 
 (defn- exception-message
-  "Return a human-readable message for an exception, unwrapping nested causes.
-  Exceptions thrown inside a future are rethrown wrapped in an ExecutionException,
-  whose own message is just the toString of the original; the real message lives on the cause."
+  "Return a human-readable message with failure context (HTTP status, network timeout, PDF error),
+  unwrapping nested causes such as ExecutionException from futures."
   [e]
   (let [root (loop [x e]
                (if-let [cause (.getCause x)]
                  (recur cause)
-                 x))]
-    (or (.getMessage root) (str root))))
+                 x))
+        msg (or (.getMessage root) (str root))
+        data (ex-data root)
+        status (:status data)]
+    (cond
+      (= 429 status)
+      (str "Rate limit exceeded (HTTP 429) — please retry shortly (" msg ")")
+
+      (= 404 status)
+      (str "Resource not found (HTTP 404): " msg)
+
+      (#{401 403} status)
+      (str "Authentication/authorization error (HTTP " status "): " msg)
+
+      (and (number? status) (>= status 500))
+      (str "Upstream API service error (HTTP " status "): " msg)
+
+      (#{:pdf-encrypted :pdf-corrupt :pdf-empty :pdf-error} (:type data))
+      msg
+
+      (instance? SocketTimeoutException root)
+      (str "Network timeout while contacting external service: " msg)
+
+      (or (instance? UnknownHostException root)
+          (instance? ConnectException root))
+      (str "Network connection error (" (.getSimpleName (class root)) "): " msg)
+
+      (instance? IOException root)
+      (str "I/O error (" (.getSimpleName (class root)) "): " msg)
+
+      (instance? clojure.lang.ExceptionInfo root)
+      msg
+
+      :else
+      (str msg " [" (.getSimpleName (class root)) "]"))))
 
 
 (defn- paper-year
   "Coerce a paper's :year field (integer or string, depending on source) to an integer, or nil if absent."
   [paper]
-  (when-let [y (:year paper)]
-    (if (number? y)
-      (int y)
-      (some->> (str y) (re-find #"\d{4}") Integer/parseInt))))
+  (api/parse-year (:year paper)))
 
 
 (defn- within-year-range?
@@ -81,29 +148,83 @@
   (boolean (or (:is-oa paper) (:oa-url paper))))
 
 
+(def source-of-truth-hierarchy
+  "Global Source of Truth (SOT) priority order per metadata field when aggregating multiple APIs."
+  {:doi ["Crossref" "OpenAlex" "Springer Nature" "Semantic Scholar" "PubMed" "arXiv"]
+   :title ["Crossref" "OpenAlex" "Semantic Scholar" "Springer Nature" "PubMed" "arXiv"]
+   :year ["Crossref" "OpenAlex" "PubMed" "Springer Nature" "Semantic Scholar" "arXiv"]
+   :authors ["Semantic Scholar" "OpenAlex" "Crossref" "Springer Nature" "PubMed" "arXiv"]
+   :venue ["Crossref" "OpenAlex" "Springer Nature" "Semantic Scholar" "PubMed" "arXiv"]
+   :abstract ["Semantic Scholar" "OpenAlex" "Springer Nature" "arXiv" "Crossref" "PubMed"]
+   :citation-count ["OpenAlex" "Semantic Scholar" "Crossref" "Springer Nature" "PubMed" "arXiv"]
+   :is-oa ["OpenAlex" "arXiv" "Springer Nature" "Semantic Scholar" "Crossref" "PubMed"]
+   :oa-url ["OpenAlex" "arXiv" "Springer Nature" "Semantic Scholar" "Crossref" "PubMed"]
+   :url ["OpenAlex" "Semantic Scholar" "arXiv" "PubMed" "Crossref" "Springer Nature"]})
+
+
+(defn- present-field?
+  "True if a paper field value is meaningfully populated."
+  [field v]
+  (case field
+    :authors (boolean (seq (filter identity v)))
+    :year (some? v)
+    :citation-count (some? v)
+    :is-oa (boolean v)
+    (and (some? v) (not (string/blank? (str v))))))
+
+
+(defn- source-rank
+  "Return the 0-based priority index of source for field in source-of-truth-hierarchy."
+  [field source]
+  (let [order (get source-of-truth-hierarchy field [])
+        idx (.indexOf ^java.util.List order source)]
+    (if (neg? idx) Integer/MAX_VALUE idx)))
+
+
+(defn- merge-papers-with-sot
+  "Merge duplicate paper maps into one authoritative record according to source-of-truth-hierarchy,
+  recording :sources and per-field provenance in :field-sources."
+  [matches]
+  (if (= 1 (count matches))
+    (let [p (first matches)]
+      (cond-> p
+        (:source p) (assoc :sources [(:source p)])))
+    (let [base (first matches)
+          sources (->> matches (keep :source) distinct vec)
+          sot-fields [:id :doi :title :year :authors :venue :abstract :is-oa :oa-url :url]
+          chosen (reduce (fn [{:keys [paper field-sources]} field]
+                           (let [candidates (filter #(present-field? field (get % field)) matches)]
+                             (if (seq candidates)
+                               (let [best (first (sort-by #(source-rank field (:source %)) candidates))]
+                                 {:paper (assoc paper field (get best field))
+                                  :field-sources (cond-> field-sources
+                                                   (:source best) (assoc field (:source best)))})
+                               {:paper paper :field-sources field-sources})))
+                         {:paper base :field-sources {}}
+                         sot-fields)
+          cite-candidates (filter #(some? (:citation-count %)) matches)
+          best-cite (when (seq cite-candidates)
+                      (first (sort-by (fn [p] [(- (long (:citation-count p)))
+                                               (source-rank :citation-count (:source p))])
+                                      cite-candidates)))]
+      (cond-> (:paper chosen)
+        best-cite (assoc :citation-count (:citation-count best-cite))
+        (and best-cite (:source best-cite)) (assoc-in [:field-sources :citation-count] (:source best-cite))
+        (seq sources) (assoc :sources sources :source (string/join ", " sources))
+        (seq (:field-sources chosen)) (assoc :field-sources (:field-sources chosen))))))
+
+
 (defn deduplicate-papers
-  "Deduplicate a collection of paper maps by clean DOI first, then by clean title."
+  "Deduplicate a collection of paper maps by clean DOI first, then by clean title,
+  resolving conflicting metadata via source-of-truth-hierarchy."
   [papers]
   (let [before-cnt (count papers)
         by-doi (group-by #(clean-doi (:doi %)) (filter :doi papers))
         no-doi (filter #(nil? (:doi %)) papers)
-        ;; Merge papers with identical DOI
-        merged-doi (map (fn [[_ matches]]
-                          (reduce (fn [acc paper]
-                                    (cond-> acc
-                                      (and (not (:abstract acc)) (:abstract paper)) (assoc :abstract (:abstract paper))
-                                      (> (or (:citation-count paper) 0) (or (:citation-count acc) 0)) (assoc :citation-count (:citation-count paper))
-                                      (:is-oa paper) (assoc :is-oa (:is-oa paper) :oa-url (:oa-url paper))
-                                      (:url paper) (assoc :url (:url paper))))
-                                  (first matches)
-                                  (rest matches)))
-                        by-doi)
+        merged-doi (map (fn [[_ matches]] (merge-papers-with-sot matches)) by-doi)
         all-candidates (concat merged-doi no-doi)
-        ;; Finally group by cleaned title to catch duplicates without DOIs
         by-title (group-by #(clean-title (:title %)) all-candidates)
-        results (map (fn [[_ matches]]
-                       (first matches))
-                     by-title)]
+        results (map (fn [[_ matches]] (merge-papers-with-sot matches)) by-title)]
     (log/info "Deduplication: reduced paper list size from" before-cnt "to" (count results))
     results))
 
@@ -174,24 +295,20 @@
   [{:keys [^{:doc "The DOI of the paper" :type "string"} doi]}]
   (try
     (log/info "Calling get_citations tool for DOI:" doi)
-    (if (string/blank? doi)
+    (cond
+      (string/blank? doi)
       (do
         (log/warn "get_citations tool received empty DOI")
         (eg/make-call-tool-result [(eg/make-text-content "DOI cannot be empty.")]))
+
+      (not (valid-doi? doi))
+      (do
+        (log/warn "get_citations tool received invalid DOI:" doi)
+        (invalid-doi-error doi))
+
+      :else
       (let [clean (clean-doi doi)
-            ;; Query OpenAlex citing API
-            url (str "https://api.openalex.org/works?filter=cites:https://doi.org/" clean)
-            resp (http/get url {:headers api/default-headers
-                                :query-params {:per_page 10}})
-            body (api/safe-json-parse (:body resp))
-            oa-citing (map (fn [item]
-                             {:title (:title item)
-                              :authors (map #(get-in % [:author :display_name]) (:authorships item))
-                              :year (:publication_year item)
-                              :venue (get-in item [:primary_location :source :display_name])
-                              :doi (:doi item)
-                              :citation-count (or (:cited_by_count item) 0)})
-                           (:results body))
+            oa-citing (api/fetch-openalex-citations clean 10)
             sorted-citing (sort-by #(or (:citation-count %) 0) > oa-citing)
             report-items (map format-paper-markdown (take 15 sorted-citing))
             report (str "# Papers citing DOI: " doi "\n\n"
@@ -202,7 +319,7 @@
         (eg/make-call-tool-result [(eg/make-text-content report)])))
     (catch Exception e
       (log/error e "Error in get-citations tool")
-      (es/make-text-tool-result-error (str "Error fetching citations: " (.getMessage e))))))
+      (es/make-text-tool-result-error (str "Error fetching citations: " (exception-message e))))))
 
 
 ;; ==========================================
@@ -215,10 +332,18 @@
            ^{:doc "Maximum number of references to return (default 15, max 50)" :type "integer"} limit]}]
   (try
     (log/info "Calling get_references tool for DOI:" doi)
-    (if (string/blank? doi)
+    (cond
+      (string/blank? doi)
       (do
         (log/warn "get_references tool received empty DOI")
         (eg/make-call-tool-result [(eg/make-text-content "DOI cannot be empty.")]))
+
+      (not (valid-doi? doi))
+      (do
+        (log/warn "get_references tool received invalid DOI:" doi)
+        (invalid-doi-error doi))
+
+      :else
       (let [max-refs (min (max 1 (or limit 15)) 50)
             refs (api/fetch-openalex-references doi max-refs)
             sorted-refs (sort-by #(or (:citation-count %) 0) > refs)
@@ -385,14 +510,24 @@
   [{:keys [^{:doc "DOI of the seed paper (e.g. 10.1038/nature12373), or a Semantic Scholar paper ID" :type "string"} doi]}]
   (try
     (log/info "Calling find_similar_papers tool for DOI:" doi)
-    (if (string/blank? doi)
+    (cond
+      (string/blank? doi)
       (do
         (log/warn "find_similar_papers tool received empty DOI")
         (eg/make-call-tool-result [(eg/make-text-content "DOI cannot be empty.")]))
+
+      (and (not (valid-doi? doi))
+           (not (valid-semantic-scholar-id? doi)))
+      (do
+        (log/warn "find_similar_papers tool received invalid identifier:" doi)
+        (es/make-text-tool-result-error
+          (str "Invalid DOI or Semantic Scholar ID: '" doi "'. Expected a DOI (e.g. '10.1038/nature12373') or Semantic Scholar ID.")))
+
+      :else
       (let [clean (clean-doi doi)
-            paper-id (if (re-matches #"^10\." clean)
+            paper-id (if (valid-doi? doi)
                        (str "DOI:" clean)
-                       clean)
+                       (string/trim doi))
             similar (api/fetch-semantic-scholar-recommendations paper-id)
             deduped (deduplicate-papers similar)
             sorted (sort-by #(or (:citation-count %) 0) > deduped)
@@ -405,7 +540,7 @@
         (eg/make-call-tool-result [(eg/make-text-content report)])))
     (catch Exception e
       (log/error e "Error in find-similar-papers tool")
-      (es/make-text-tool-result-error (str "Error finding similar papers: " (.getMessage e))))))
+      (es/make-text-tool-result-error (str "Error finding similar papers: " (exception-message e))))))
 
 
 ;; ==========================================
@@ -417,10 +552,18 @@
   [{:keys [^{:doc "The DOI of the paper" :type "string"} doi]}]
   (try
     (log/info "Calling retrieve_full_text tool for DOI:" doi)
-    (if (string/blank? doi)
+    (cond
+      (string/blank? doi)
       (do
         (log/warn "retrieve_full_text tool received empty DOI")
         (eg/make-call-tool-result [(eg/make-text-content "DOI cannot be empty.")]))
+
+      (not (valid-doi? doi))
+      (do
+        (log/warn "retrieve_full_text tool received invalid DOI:" doi)
+        (invalid-doi-error doi))
+
+      :else
       (let [paper (api/fetch-openalex-by-doi doi)]
         (if paper
           (let [oa-status (if (:is-oa paper) "Open Access (Free to Read)" "Paywalled / Restricted")
@@ -440,12 +583,31 @@
             (eg/make-call-tool-result [(eg/make-text-content (str "Could not find paper with DOI " doi " in the OpenAlex database."))])))))
     (catch Exception e
       (log/error e "Error in retrieve-full-text tool")
-      (es/make-text-tool-result-error (str "Error retrieving full text: " (.getMessage e))))))
+      (es/make-text-tool-result-error (str "Error retrieving full text: " (exception-message e))))))
 
 
 ;; ==========================================
 ;; MCP Tool: compare_papers
 ;; ==========================================
+
+(defn- sanitize-table-cell
+  "Escape Markdown table pipes and newlines inside a cell string."
+  [s]
+  (-> (str s)
+      (string/replace "|" "\\|")
+      (string/replace #"\r?\n" " ")
+      (string/trim)))
+
+
+(defn- format-attributed-cell
+  "Format a metadata field for compare_papers with explicit source attribution when missing."
+  [paper field value-fn]
+  (let [raw (get paper field)
+        source-label (or (get-in paper [:field-sources field]) (:source paper) "OpenAlex")]
+    (if (present-field? field raw)
+      (sanitize-table-cell (value-fn raw))
+      (str "_Missing (not in " source-label ")_"))))
+
 
 (defn ^{:mcp-name "compare_papers" :mcp-type :tool} compare-papers
   "Compare multiple papers side-by-side using their DOIs."
@@ -456,34 +618,50 @@
       (do
         (log/warn "compare_papers tool received empty DOIs list")
         (eg/make-call-tool-result [(eg/make-text-content "Please provide at least one DOI.")]))
-      (let [doi-list (map string/trim (string/split dois #","))
-            papers (keep api/fetch-openalex-by-doi doi-list)]
-        (if (seq papers)
-          (let [table-header (str "| Field | " (string/join " | " (map #(str "Paper " %1) (range 1 (inc (count papers))))) " |\n")
-                separator-line (str "| --- | " (string/join " | " (repeat (count papers) "---")) " |\n")
-                title-row (str "| Title | " (string/join " | " (map :title papers)) " |\n")
-                authors-row (str "| Authors | " (string/join " | " (map #(string/join ", " (take 2 (:authors %))) papers)) " |\n")
-                year-row (str "| Year | " (string/join " | " (map :year papers)) " |\n")
-                venue-row (str "| Venue | " (string/join " | " (map :venue papers)) " |\n")
-                citations-row (str "| Citations | " (string/join " | " (map :citation-count papers)) " |\n")
-                oa-row (str "| Open Access | " (string/join " | " (map #(if (:is-oa %) "Yes" "No") papers)) " |\n")
-
-                abstracts (string/join "\n\n" (map-indexed (fn [idx paper]
-                                                             (str "### Paper " (inc idx) ": " (:title paper) "\n"
-                                                                  (or (:abstract paper) "No abstract available.")))
-                                                           papers))
-                report (str "# Side-by-Side Paper Comparison\n\n"
-                            table-header separator-line title-row authors-row year-row venue-row citations-row oa-row "\n"
-                            "## Abstracts Comparison\n\n"
-                            abstracts)]
-            (log/info "compare_papers completed successfully comparing" (count papers) "papers")
-            (eg/make-call-tool-result [(eg/make-text-content report)]))
+      (let [{:keys [valid invalid]} (parse-and-validate-dois dois)]
+        (cond
+          (seq invalid)
           (do
-            (log/warn "None of the provided DOIs could be resolved:" dois)
-            (eg/make-call-tool-result [(eg/make-text-content "None of the provided DOIs could be resolved in OpenAlex.")])))))
+            (log/warn "compare_papers tool received invalid DOIs:" invalid)
+            (es/make-text-tool-result-error
+              (str "Invalid DOI format(s): " (string/join ", " invalid)
+                   ". Expected format like '10.1038/nature12373'.")))
+
+          (empty? valid)
+          (eg/make-call-tool-result [(eg/make-text-content "Please provide at least one DOI.")])
+
+          :else
+          (let [papers (keep api/fetch-openalex-by-doi valid)]
+            (if (seq papers)
+              (let [table-header (str "| Field | " (string/join " | " (map #(str "Paper " %1) (range 1 (inc (count papers))))) " |\n")
+                    separator-line (str "| --- | " (string/join " | " (repeat (count papers) "---")) " |\n")
+                    source-row (str "| Source | " (string/join " | " (map #(or (:source %) "OpenAlex") papers)) " |\n")
+                    title-row (str "| Title | " (string/join " | " (map #(format-attributed-cell % :title identity) papers)) " |\n")
+                    authors-row (str "| Authors | " (string/join " | " (map #(format-attributed-cell % :authors (fn [a] (string/join ", " (take 2 (filter identity a))))) papers)) " |\n")
+                    year-row (str "| Year | " (string/join " | " (map #(format-attributed-cell % :year str) papers)) " |\n")
+                    venue-row (str "| Venue | " (string/join " | " (map #(format-attributed-cell % :venue identity) papers)) " |\n")
+                    citations-row (str "| Citations | " (string/join " | " (map #(format-attributed-cell % :citation-count str) papers)) " |\n")
+                    oa-row (str "| Open Access | " (string/join " | " (map #(if (:is-oa %) "Yes" "No") papers)) " |\n")
+                    abstracts (string/join "\n\n" (map-indexed (fn [idx paper]
+                                                                 (let [src (or (get-in paper [:field-sources :abstract]) (:source paper) "OpenAlex")
+                                                                       title (or (:title paper) (str "Unknown title (missing from " src ")"))]
+                                                                   (str "### Paper " (inc idx) ": " title "\n"
+                                                                        (if (present-field? :abstract (:abstract paper))
+                                                                          (str "*Source: " src "*\n\n" (:abstract paper))
+                                                                          (str "_No abstract available (missing from " src ")._")))))
+                                                               papers))
+                    report (str "# Side-by-Side Paper Comparison\n\n"
+                                table-header separator-line source-row title-row authors-row year-row venue-row citations-row oa-row "\n"
+                                "## Abstracts Comparison\n\n"
+                                abstracts)]
+                (log/info "compare_papers completed successfully comparing" (count papers) "papers")
+                (eg/make-call-tool-result [(eg/make-text-content report)]))
+              (do
+                (log/warn "None of the provided DOIs could be resolved:" dois)
+                (eg/make-call-tool-result [(eg/make-text-content "None of the provided DOIs could be resolved in OpenAlex.")])))))))
     (catch Exception e
       (log/error e "Error in compare-papers tool")
-      (es/make-text-tool-result-error (str "Error comparing papers: " (.getMessage e))))))
+      (es/make-text-tool-result-error (str "Error comparing papers: " (exception-message e))))))
 
 
 ;; ==========================================
@@ -520,7 +698,7 @@
                                                               review-body))])))
     (catch Exception e
       (log/error e "Error in build-literature-review tool")
-      (es/make-text-tool-result-error (str "Error building literature review: " (.getMessage e))))))
+      (es/make-text-tool-result-error (str "Error building literature review: " (exception-message e))))))
 
 
 ;; ==========================================
@@ -537,20 +715,32 @@
       (do
         (log/warn "export_citations tool received empty DOIs list")
         (eg/make-call-tool-result [(eg/make-text-content "DOIs list cannot be empty.")]))
-      (let [doi-list (map string/trim (string/split dois #","))
-            mime-type (if (= (string/lower-case format) "ris")
-                        "application/x-research-info-systems"
-                        "application/x-bibtex")
-            citations (map (fn [doi]
-                             (str "% DOI: " doi "\n"
-                                  (api/fetch-citation-format doi mime-type) "\n"))
-                           doi-list)
-            report (string/join "\n" citations)]
-        (log/info "export_citations completed successfully exporting" (count doi-list) "citations")
-        (eg/make-call-tool-result [(eg/make-text-content report)])))
+      (let [{:keys [valid invalid]} (parse-and-validate-dois dois)]
+        (cond
+          (seq invalid)
+          (do
+            (log/warn "export_citations tool received invalid DOIs:" invalid)
+            (es/make-text-tool-result-error
+              (str "Invalid DOI format(s): " (string/join ", " invalid)
+                   ". Expected format like '10.1038/nature12373'.")))
+
+          (empty? valid)
+          (eg/make-call-tool-result [(eg/make-text-content "DOIs list cannot be empty.")])
+
+          :else
+          (let [mime-type (if (= (string/lower-case (or format "bibtex")) "ris")
+                            "application/x-research-info-systems"
+                            "application/x-bibtex")
+                citations (map (fn [doi]
+                                 (str "% DOI: " doi "\n"
+                                      (api/fetch-citation-format doi mime-type) "\n"))
+                               valid)
+                report (string/join "\n" citations)]
+            (log/info "export_citations completed successfully exporting" (count valid) "citations")
+            (eg/make-call-tool-result [(eg/make-text-content report)])))))
     (catch Exception e
       (log/error e "Error in export-citations tool")
-      (es/make-text-tool-result-error (str "Error exporting citations: " (.getMessage e))))))
+      (es/make-text-tool-result-error (str "Error exporting citations: " (exception-message e))))))
 
 
 (defn- analyze-tokens
@@ -622,7 +812,7 @@
         (eg/make-call-tool-result [(eg/make-text-content report)])))
     (catch Exception e
       (log/error e "Error in find-nature-papers-by-abstract tool")
-      (es/make-text-tool-result-error (str "Error searching Nature papers: " (.getMessage e))))))
+      (es/make-text-tool-result-error (str "Error searching Nature papers: " (exception-message e))))))
 
 
 ;; ==========================================
@@ -728,6 +918,11 @@
         (log/warn "summarize_paper received empty DOI and URL parameters")
         (eg/make-call-tool-result [(eg/make-text-content "Either 'doi' or 'url' must be provided.")]))
 
+      (and (string/blank? url) (not (valid-doi? doi)))
+      (do
+        (log/warn "summarize_paper received invalid DOI:" doi)
+        (invalid-doi-error doi))
+
       :else
       (let [target-url (resolve-paper-url doi url)]
         (log/info "Resolved target URL for paper summarization:" target-url)
@@ -766,7 +961,7 @@
             (eg/make-call-tool-result [(eg/make-text-content summary-report)])))))
     (catch Exception e
       (log/error e "Error in summarize-paper tool")
-      (es/make-text-tool-result-error (str "Error summarizing paper: " (.getMessage e))))))
+      (es/make-text-tool-result-error (str "Error summarizing paper: " (exception-message e))))))
 
 
 ;; ==========================================
@@ -864,10 +1059,18 @@
            ^{:doc "Maximum characters to return (default 8000)" :type "integer"} max-chars]}]
   (try
     (log/info "Calling inspect_paper_sections tool with DOI:" doi "URL:" url "section:" section "query:" query)
-    (if (and (string/blank? doi) (string/blank? url))
+    (cond
+      (and (string/blank? doi) (string/blank? url))
       (do
         (log/warn "inspect_paper_sections received empty DOI and URL parameters")
         (eg/make-call-tool-result [(eg/make-text-content "Either 'doi' or 'url' must be provided.")]))
+
+      (and (string/blank? url) (not (valid-doi? doi)))
+      (do
+        (log/warn "inspect_paper_sections received invalid DOI:" doi)
+        (invalid-doi-error doi))
+
+      :else
       (let [target-url (resolve-paper-url doi url)
             cap (min (max 500 (or max-chars 8000)) 30000)
             paper-text (api/download-and-extract-paper target-url)

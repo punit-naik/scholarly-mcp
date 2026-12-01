@@ -14,7 +14,7 @@
   (try
     (log/info "Requesting paper summary from Gemini API")
     (let [url "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent"
-          resp (http/post url {:query-params {:key api-key}
+          resp (api/http-post-with-retry url {:query-params {:key api-key}
                                :headers {"Content-Type" "application/json"}
                                :body (json/generate-string
                                        {:contents [{:parts [{:text (str "Summarize the following academic paper in detail. Highlight the core contribution, methodology, key findings, and limitations.\n\n"
@@ -41,7 +41,7 @@
   (try
     (log/info "Requesting paper summary from OpenAI API")
     (let [url "https://api.openai.com/v1/chat/completions"
-          resp (http/post url {:headers {"Authorization" (str "Bearer " api-key)
+          resp (api/http-post-with-retry url {:headers {"Authorization" (str "Bearer " api-key)
                                          "Content-Type" "application/json"}
                                :body (json/generate-string
                                        {:model "gpt-4o-mini"
@@ -69,7 +69,7 @@
   (try
     (log/info "Requesting paper summary from Anthropic API")
     (let [url "https://api.anthropic.com/v1/messages"
-          resp (http/post url {:headers {"x-api-key" api-key
+          resp (api/http-post-with-retry url {:headers {"x-api-key" api-key
                                          "anthropic-version" "2023-06-01"
                                          "Content-Type" "application/json"}
                                :body (json/generate-string

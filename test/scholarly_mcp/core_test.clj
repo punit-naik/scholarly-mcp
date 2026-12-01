@@ -6,14 +6,19 @@
     [plumcp.core.api.mcp-server :as ms]
     [plumcp.core.deps.runtime :as rt]
     [scholarly-mcp.api :as api]
-    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords search-papers get-citations get-references search-author analyze-research-trends find-similar-papers retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper inspect-paper-sections]])
+    [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords valid-doi? valid-semantic-scholar-id? search-papers get-citations get-references search-author analyze-research-trends find-similar-papers retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper inspect-paper-sections]])
   (:import
     (java.io
       ByteArrayOutputStream)
+    (java.net
+      SocketTimeoutException)
     (org.apache.pdfbox.pdmodel
       PDDocument
       PDPage
       PDPageContentStream)
+    (org.apache.pdfbox.pdmodel.encryption
+      AccessPermission
+      StandardProtectionPolicy)
     (org.apache.pdfbox.pdmodel.font
       PDType1Font)))
 
@@ -265,7 +270,7 @@
     (with-redefs [api/fetch-semantic-scholar-recommendations
                   (constantly [{:title "Similar One" :doi "10.2/sim1" :citation-count 30}
                                {:title "Similar Two" :doi "10.2/sim2" :citation-count nil}])]
-      (let [res (find-similar-papers {:doi "10.1/seed"})
+      (let [res (find-similar-papers {:doi "10.1000/seed"})
             text (-> res :content first :text)]
         (is (= false (:isError res)))
         (is (string/includes? text "Similar One"))
@@ -518,3 +523,192 @@
         (is (string/includes? search-txt "# Paper Passage Search"))
         (is (string/includes? search-txt "Section: 2. Methodology"))
         (is (string/includes? search-txt "AdamW optimizer"))))))
+
+
+(deftest rate-limit-retry-backoff-test
+  (testing "http-get-with-retry retries HTTP 429 with exponential backoff and succeeds"
+    (let [attempts (atom 0)
+          sleeps (atom [])]
+      (with-redefs [api/retry-sleep (fn [ms] (swap! sleeps conj ms))
+                    http/get (fn [_url _opts]
+                               (let [n (swap! attempts inc)]
+                                 (if (< n 3)
+                                   (throw (ex-info "Rate limited" {:status 429 :headers {}}))
+                                   {:status 200 :body "{\"ok\": true}"})))]
+        (let [resp (api/http-get-with-retry "https://api.example.org/works" {})]
+          (is (= 3 @attempts))
+          (is (= [1000 2000] @sleeps))
+          (is (= "{\"ok\": true}" (:body resp)))))))
+
+  (testing "http-get-with-retry respects Retry-After header and rethrows after max retries"
+    (let [attempts (atom 0)
+          sleeps (atom [])]
+      (with-redefs [api/retry-sleep (fn [ms] (swap! sleeps conj ms))
+                    http/get (fn [_url _opts]
+                               (swap! attempts inc)
+                               (throw (ex-info "Too Many Requests" {:status 429 :headers {"retry-after" "3"}})))]
+        (binding [api/*retry-delays-ms* [500 1000]]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Too Many Requests"
+                                (api/http-get-with-retry "https://api.example.org/works" {})))
+          (is (= 3 @attempts))
+          (is (= [3000 3000] @sleeps)))))))
+
+
+(deftest date-parsing-test
+  (testing "parse-year handles heterogeneous formats via java.time and regex fallback"
+    (is (= 2024 (api/parse-year "2024")))
+    (is (= 2024 (api/parse-year "2024-05")))
+    (is (= 2024 (api/parse-year "2024-05-19")))
+    (is (= 2024 (api/parse-year "2024-05-19T12:34:56Z")))
+    (is (= 2024 (api/parse-year "15-03-2024")))
+    (is (= 2024 (api/parse-year "2024/03/15")))
+    (is (= 2024 (api/parse-year "2024 Jan 15")))
+    (is (= 2024 (api/parse-year "2024 Jan")))
+    (is (= 2024 (api/parse-year "Mar 2024")))
+    (is (= 2023 (api/parse-year "2023 Jan-Feb")))
+    (is (= 2022 (api/parse-year 2022)))
+    (is (nil? (api/parse-year "ab")))
+    (is (nil? (api/parse-year "")))
+    (is (nil? (api/parse-year nil)))))
+
+
+(defn generate-encrypted-test-pdf
+  [text]
+  (with-open [doc (PDDocument.)]
+    (let [page (PDPage.)]
+      (.addPage doc page)
+      (with-open [content (PDPageContentStream. doc page)]
+        (.beginText content)
+        (.setFont content PDType1Font/HELVETICA_BOLD 12)
+        (.newLineAtOffset content 100 700)
+        (.showText content text)
+        (.endText content))
+      (let [policy (StandardProtectionPolicy. "owner-pass" "user-pass" (AccessPermission.))]
+        (.protect doc policy)
+        (let [out (ByteArrayOutputStream.)]
+          (.save doc out)
+          (.toByteArray out))))))
+
+
+(deftest pdf-robustness-test
+  (testing "extract-pdf-text classifies empty, corrupted, and encrypted PDFs cleanly"
+    (try
+      (api/extract-pdf-text (byte-array 0))
+      (is false "Expected exception for empty PDF")
+      (catch clojure.lang.ExceptionInfo e
+        (is (= :pdf-empty (:type (ex-data e))))))
+
+    (try
+      (api/extract-pdf-text (.getBytes "not actually a pdf" "UTF-8"))
+      (is false "Expected exception for corrupted PDF")
+      (catch clojure.lang.ExceptionInfo e
+        (is (= :pdf-corrupt (:type (ex-data e))))))
+
+    (let [enc-bytes (generate-encrypted-test-pdf "Secret PDF")]
+      (try
+        (api/extract-pdf-text enc-bytes)
+        (is false "Expected exception for encrypted PDF")
+        (catch clojure.lang.ExceptionInfo e
+          (is (= :pdf-encrypted (:type (ex-data e)))))))))
+
+
+(deftest doi-validation-test
+  (testing "valid-doi? and valid-semantic-scholar-id? validate formats accurately"
+    (is (valid-doi? "10.1038/nature12373"))
+    (is (valid-doi? "https://doi.org/10.1145/3703155"))
+    (is (not (valid-doi? "10.1/short")))
+    (is (not (valid-doi? "not-a-doi")))
+    (is (not (valid-doi? "12345")))
+    (is (valid-semantic-scholar-id? "649def34f8be52c8b66281af98ae884c09aef38b"))
+    (is (valid-semantic-scholar-id? "arXiv:2101.00001"))
+    (is (not (valid-semantic-scholar-id? "not-an-id"))))
+
+  (testing "Tools reject invalid DOIs without making network requests"
+    (let [called? (atom false)]
+      (with-redefs [http/get (fn [& _] (reset! called? true) {:body "{}"})
+                    api/fetch-openalex-by-doi (fn [& _] (reset! called? true) nil)
+                    api/fetch-openalex-references (fn [& _] (reset! called? true) [])
+                    api/fetch-semantic-scholar-recommendations (fn [& _] (reset! called? true) [])
+                    api/fetch-citation-format (fn [& _] (reset! called? true) "")]
+        (doseq [res [(get-citations {:doi "not-a-doi"})
+                     (get-references {:doi "10.1/bad"})
+                     (find-similar-papers {:doi "bad-id"})
+                     (retrieve-full-text {:doi "xyz"})
+                     (compare-papers {:dois "10.1038/nature12373,bad-doi"})
+                     (export-citations {:dois "bad-doi"})
+                     (summarize-paper {:doi "bad-doi"})
+                     (inspect-paper-sections {:doi "bad-doi"})]]
+          (is (= true (:isError res)))
+          (is (string/includes? (-> res :content first :text) "Invalid")))
+        (is (not @called?))))))
+
+
+(deftest source-of-truth-and-attribution-test
+  (testing "deduplicate-papers enforces source-of-truth hierarchy across DOI and title merges"
+    (let [papers [{:source "Semantic Scholar"
+                   :title "Conflicting Study"
+                   :doi "10.1000/sot"
+                   :year 2022
+                   :authors ["A. Researcher" "B. Coauthor"]
+                   :venue "S2 Venue"
+                   :abstract "Rich S2 abstract."
+                   :citation-count 15}
+                  {:source "Crossref"
+                   :title "Conflicting Study (Authoritative)"
+                   :doi "https://doi.org/10.1000/sot"
+                   :year 2023
+                   :authors ["A. R."]
+                   :venue "Nature Machine Intelligence"
+                   :citation-count 10}
+                  {:source "OpenAlex"
+                   :title "No DOI Match"
+                   :doi nil
+                   :year 2021
+                   :citation-count 5}
+                  {:source "Semantic Scholar"
+                   :title "no doi match!"
+                   :doi nil
+                   :year 2020
+                   :abstract "Recovered abstract"
+                   :citation-count 8}]
+          deduped (deduplicate-papers papers)
+          sot-paper (first (filter #(= "10.1000/sot" (scholarly-mcp.tools/clean-doi (:doi %))) deduped))
+          title-paper (first (filter #(string/includes? (:title %) "No DOI") deduped))]
+      (is (= 2 (count deduped)))
+      (is (= 2023 (:year sot-paper)))
+      (is (= "Conflicting Study (Authoritative)" (:title sot-paper)))
+      (is (= ["A. Researcher" "B. Coauthor"] (:authors sot-paper)))
+      (is (= "Rich S2 abstract." (:abstract sot-paper)))
+      (is (= "Crossref" (get-in sot-paper [:field-sources :year])))
+      (is (= "Semantic Scholar" (get-in sot-paper [:field-sources :authors])))
+      (is (= 2021 (:year title-paper)))
+      (is (= "Recovered abstract" (:abstract title-paper)))
+      (is (= 8 (:citation-count title-paper)))))
+
+  (testing "compare_papers explicitly attributes missing fields to their source"
+    (with-redefs [api/fetch-openalex-by-doi
+                  (fn [doi]
+                    (if (string/includes? doi "10.1000")
+                      {:source "OpenAlex" :title "Complete Paper" :authors ["Alice"] :year 2024 :venue "Nature" :citation-count 10 :is-oa true :abstract "Full abstract."}
+                      {:source "OpenAlex" :title "Sparse Paper" :authors [] :year nil :venue nil :citation-count 0 :is-oa false :abstract nil}))]
+      (let [res (compare-papers {:dois "10.1000/a,10.2000/b"})
+            text (-> res :content first :text)]
+        (is (= false (:isError res)))
+        (is (string/includes? text "_Missing (not in OpenAlex)_"))
+        (is (string/includes? text "_No abstract available (missing from OpenAlex)._"))
+        (is (string/includes? text "*Source: OpenAlex*"))))))
+
+
+(deftest descriptive-error-context-test
+  (testing "Tools surface HTTP status codes and network/PDF failure causes in error responses"
+    (with-redefs [api/fetch-openalex-by-doi (fn [_] (throw (ex-info "Too Many Requests" {:status 429})))]
+      (let [res (retrieve-full-text {:doi "10.1038/nature12373"})
+            text (-> res :content first :text)]
+        (is (= true (:isError res)))
+        (is (string/includes? text "HTTP 429"))))
+
+    (with-redefs [api/search-openalex (fn [& _] (throw (SocketTimeoutException. "read timed out")))]
+      (let [res (search-papers {:query "test"})
+            text (-> res :content first :text)]
+        (is (= true (:isError res)))
+        (is (string/includes? text "Network timeout"))))))
