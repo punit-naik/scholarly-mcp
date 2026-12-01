@@ -123,7 +123,12 @@
 (deftest tool-error-result-test
   (testing "Tool exceptions are marked as MCP errors"
     (with-redefs [api/search-openalex (fn [& _args]
-                                        (throw (ex-info "boom" {})))]
+                                        (throw (ex-info "boom" {})))
+                  api/search-semantic-scholar (constantly [])
+                  api/search-arxiv (constantly [])
+                  api/search-pubmed (constantly [])
+                  api/search-springer (constantly [])
+                  api/search-crossref (constantly [])]
       (let [res (search-papers {:query "test"})
             text (-> res :content first :text)]
         (is (= true (:isError res)))
@@ -227,7 +232,7 @@
                                                     (Thread/sleep 10)
                                                     (scholarly-mcp.tools/summarize-paper-callback
                                                       (rt/?>assoc {:content {:type "text", :text "Sampling Mocked Summary"}}
-                                                                  rt/?request-id
+                                                                  @(requiring-resolve 'plumcp.core.deps.runtime/?request-id)
                                                                   req-id)))))]
         (let [res (summarize-paper {:doi "10.1234/mock"})
               text (-> res :content first :text)]
@@ -237,10 +242,10 @@
 (deftest dedup-nil-citation-count-test
   (testing "Deduplication tolerates nil citation counts"
     (let [papers [{:title "A Great Paper" :doi "10.1234/abc" :citation-count nil}
-                  {:title "a great paper" :doi "https://doi.org/10.1234/abc" :citation-count 20}]]
-      (let [deduped (deduplicate-papers papers)]
-        (is (= 1 (count deduped)))
-        (is (= 20 (:citation-count (first deduped))))))))
+                  {:title "a great paper" :doi "https://doi.org/10.1234/abc" :citation-count 20}]
+          deduped (deduplicate-papers papers)]
+      (is (= 1 (count deduped)))
+      (is (= 20 (:citation-count (first deduped)))))))
 
 (deftest format-paper-markdown-nil-fields-test
   (testing "Missing fields do not render as the literal string 'nil'"
@@ -707,7 +712,12 @@
         (is (= true (:isError res)))
         (is (string/includes? text "HTTP 429"))))
 
-    (with-redefs [api/search-openalex (fn [& _] (throw (SocketTimeoutException. "read timed out")))]
+    (with-redefs [api/search-openalex (fn [& _] (throw (SocketTimeoutException. "read timed out")))
+                  api/search-semantic-scholar (constantly [])
+                  api/search-arxiv (constantly [])
+                  api/search-pubmed (constantly [])
+                  api/search-springer (constantly [])
+                  api/search-crossref (constantly [])]
       (let [res (search-papers {:query "test"})
             text (-> res :content first :text)]
         (is (= true (:isError res)))

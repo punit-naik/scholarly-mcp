@@ -267,8 +267,13 @@
       (let [page-size (or limit 15)
             search-fns [api/search-openalex api/search-semantic-scholar api/search-arxiv
                         api/search-pubmed api/search-crossref api/search-springer]
-            futures (map #(future (% query page-size)) search-fns)
-            all-results (apply concat (map deref futures))
+            futures (mapv #(future (% query page-size)) search-fns)
+            all-results (try
+                          (vec (apply concat (map deref futures)))
+                          (finally
+                            (doseq [f futures]
+                              (when-not (future-done? f)
+                                (future-cancel f)))))
             filtered (->> all-results
                           (filter #(within-year-range? % year-from year-to))
                           (filter #(if oa-only (open-access? %) true)))
