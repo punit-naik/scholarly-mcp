@@ -6,12 +6,18 @@
     [plumcp.core.api.mcp-server :as ms]
     [plumcp.core.deps.runtime :as rt]
     [scholarly-mcp.api :as api]
+    [scholarly-mcp.core :as core]
+    [scholarly-mcp.llm-api :as llm]
     [scholarly-mcp.tools :refer [deduplicate-papers format-paper-markdown extract-keywords valid-doi? valid-semantic-scholar-id? search-papers get-citations get-references search-author analyze-research-trends find-similar-papers retrieve-full-text compare-papers export-citations find-nature-papers-by-abstract build-literature-review summarize-paper inspect-paper-sections]])
   (:import
     (java.io
-      ByteArrayOutputStream)
+      ByteArrayOutputStream
+      IOException
+      StringWriter)
     (java.net
-      SocketTimeoutException)
+      ConnectException
+      SocketTimeoutException
+      UnknownHostException)
     (org.apache.pdfbox.pdmodel
       PDDocument
       PDPage
@@ -20,7 +26,9 @@
       AccessPermission
       StandardProtectionPolicy)
     (org.apache.pdfbox.pdmodel.font
-      PDType1Font)))
+      PDType1Font)
+    (org.jsoup
+      Jsoup)))
 
 
 (deftest deduplication-test
@@ -722,3 +730,370 @@
             text (-> res :content first :text)]
         (is (= true (:isError res)))
         (is (string/includes? text "Network timeout"))))))
+
+
+(deftest core-main-test
+  (testing "-main prints startup banner and launches stdio MCP server"
+    (let [captured (atom nil)
+          err-writer (StringWriter.)]
+      (with-redefs [ms/run-mcp-server (fn [opts] (reset! captured opts))]
+        (binding [*err* err-writer]
+          (core/-main)))
+      (is (string/includes? (str err-writer) "Starting Scholarly MCP Server on stdio..."))
+      (is (= core/info (:info @captured)))
+      (is (= :stdio (:transport @captured)))
+      (is (seq (:vars @captured))))))
+
+
+(deftest llm-api-full-coverage-test
+  (testing "call-gemini-summary handles empty content and exceptions"
+    (with-redefs [http/post (constantly {:body "{}"})]
+      (is (string/includes? (llm/call-gemini-summary "paper" "k") "empty content")))
+    (with-redefs [http/post (fn [_ _] (throw (ex-info "gemini boom" {})))]
+      (is (string/includes? (llm/call-gemini-summary "paper" "k") "Gemini summary failed: gemini boom"))))
+
+  (testing "call-openai-summary handles success, empty content, and exceptions"
+    (with-redefs [http/post (constantly {:body "{\"choices\": [{\"message\": {\"content\": \"OpenAI Summary\"}}]}"})]
+      (is (= "OpenAI Summary" (llm/call-openai-summary "paper" "k"))))
+    (with-redefs [http/post (constantly {:body "{}"})]
+      (is (string/includes? (llm/call-openai-summary "paper" "k") "empty content")))
+    (with-redefs [http/post (fn [_ _] (throw (ex-info "openai boom" {})))]
+      (is (string/includes? (llm/call-openai-summary "paper" "k") "OpenAI summary failed: openai boom"))))
+
+  (testing "call-anthropic-summary handles success, empty content, and exceptions"
+    (with-redefs [http/post (constantly {:body "{\"content\": [{\"text\": \"Anthropic Summary\"}]}"})]
+      (is (= "Anthropic Summary" (llm/call-anthropic-summary "paper" "k"))))
+    (with-redefs [http/post (constantly {:body "{}"})]
+      (is (string/includes? (llm/call-anthropic-summary "paper" "k") "empty content")))
+    (with-redefs [http/post (fn [_ _] (throw (ex-info "anthropic boom" {})))]
+      (is (string/includes? (llm/call-anthropic-summary "paper" "k") "Anthropic summary failed: anthropic boom")))))
+
+
+(deftest api-helpers-and-resilience-test
+  (testing "log-error, safe-json-parse, retry-sleep, and response-map 429 retries"
+    (let [err-writer (StringWriter.)]
+      (binding [*err* err-writer]
+        (api/log-error "err" "detail"))
+      (is (string/includes? (str err-writer) "err detail")))
+    (is (nil? (api/safe-json-parse "{not-json")))
+    (api/retry-sleep 0)
+    (is (nil? (api/parse-year 999)))
+    (is (= 2024 (api/parse-year "2024-05-19T12:34:56+02:00[Europe/Paris]")))
+
+    (let [attempts (atom 0)
+          sleeps (atom [])]
+      (with-redefs [api/retry-sleep (fn [ms] (swap! sleeps conj ms))
+                    http/get (fn [_ _]
+                               (if (= 1 (swap! attempts inc))
+                                 {:status 429 :headers {"Retry-After" "not-a-num"}}
+                                 {:status 200 :body "{\"ok\": true}"}))
+                    http/post (fn [_ _]
+                                {:status 200 :body "{\"posted\": true}"})]
+        (is (= "{\"ok\": true}" (:body (api/http-get-with-retry "https://example.org" {}))))
+        (is (= [1000] @sleeps))
+        (is (= "{\"posted\": true}" (:body (api/http-post-with-retry "https://example.org" {}))))))
+
+    (with-redefs [api/retry-sleep (constantly nil)
+                  http/get (constantly {:status 429 :headers {:retry-after 1}})]
+      (binding [api/*retry-delays-ms* [10]]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Rate limit exceeded"
+                              (api/http-get-with-retry "https://example.org" {})))))))
+
+
+(deftest api-clients-full-coverage-test
+  (testing "OpenAlex client functions and error paths"
+    (with-redefs [http/get (constantly {:body "{\"results\": [{\"id\": \"W1\", \"title\": \"OA Work\", \"publication_year\": 2024, \"authorships\": [{\"author\": {\"display_name\": \"Ada\"}}], \"primary_location\": {\"source\": {\"display_name\": \"Nature\"}}, \"abstract_inverted_index\": {\"Hello\": [0]}, \"cited_by_count\": 5, \"open_access\": {\"is_oa\": true, \"oa_url\": \"http://oa\"}}]}"})]
+      (let [res (api/search-openalex "quantum")]
+        (is (= 1 (count res)))
+        (is (= "OA Work" (:title (first res)))))
+      (is (= 1 (count (api/fetch-openalex-citations "10.1234/test" 5))))
+      (is (= 1 (count (api/fetch-author-works "https://openalex.org/A1" 5)))))
+
+    (with-redefs [http/get (fn [_ _] (throw (ex-info "oa down" {})))]
+      (is (empty? (api/search-openalex "q")))
+      (is (nil? (api/fetch-openalex-by-doi "10.1234/a")))
+      (is (empty? (api/fetch-openalex-references "10.1234/a")))
+      (is (empty? (api/search-openalex-author "Ada")))
+      (is (empty? (api/fetch-author-works "A1")))
+      (is (= {:total 0 :groups []} (api/fetch-openalex-group-by "q" "publication_year"))))
+
+    (with-redefs [http/get (constantly {:body "{\"id\": \"W1\", \"title\": \"Found\"}"})]
+      (is (= "Found" (:title (api/fetch-openalex-by-doi "10.1234/found")))))
+    (with-redefs [http/get (constantly {:body "null"})]
+      (is (nil? (api/fetch-openalex-by-doi "10.1234/missing"))))
+
+    (with-redefs [http/get (constantly {:body "{}"})]
+      (is (empty? (api/search-openalex-author "A999")))
+      (is (= {:total 0 :groups []} (api/fetch-openalex-group-by "q" "publication_year" nil 2024))))
+
+    (with-redefs [http/get (constantly {:body "{\"id\": \"https://openalex.org/A1\", \"display_name\": \"Fallback Inst\", \"last_known_institution\": {\"display_name\": \"MIT\"}}"})]
+      (let [a (first (api/search-openalex-author "A1"))]
+        (is (= ["MIT"] (:affiliations a)))
+        (is (= 0 (:works-count a))))))
+
+  (testing "Semantic Scholar, Crossref, arXiv, PubMed, and Springer clients"
+    (with-redefs [api/env-var (fn [k] (when (= k "SEMANTIC_SCHOLAR_API_KEY") "s2-key"))
+                  http/get (constantly {:body "{\"data\": [{\"paperId\": \"P1\", \"title\": \"S2 Paper\", \"externalIds\": {\"DOI\": \"10.1000/s2\"}, \"year\": 2024, \"authors\": [{\"name\": \"Bob\"}], \"venue\": \"ICML\", \"abstract\": \"Abs\", \"citationCount\": 3, \"url\": \"http://s2\"}], \"recommendedPapers\": [{\"paperId\": \"P2\", \"title\": \"Rec Paper\", \"year\": 2023}]}"})]
+      (is (= "S2 Paper" (:title (first (api/search-semantic-scholar "test")))))
+      (is (= "Rec Paper" (:title (first (api/fetch-semantic-scholar-recommendations "P1"))))))
+
+    (with-redefs [api/env-var (constantly nil)
+                  http/get (fn [_ _] (throw (ex-info "s2 down" {})))]
+      (is (empty? (api/search-semantic-scholar "test")))
+      (is (empty? (api/fetch-semantic-scholar-recommendations "P1"))))
+
+    (with-redefs [http/get (constantly {:body "{\"message\": {\"items\": [{\"DOI\": \"10.1000/cr\", \"title\": [\"CR Paper\"], \"created\": {\"date-parts\": [[2021]]}, \"author\": [{\"given\": \"Jane\", \"family\": \"Doe\"}], \"container-title\": [\"Science\"], \"is-referenced-by-count\": 7}]}}"})]
+      (let [cr (first (api/search-crossref "test"))]
+        (is (= "CR Paper" (:title cr)))
+        (is (= ["Jane Doe"] (:authors cr)))
+        (is (= 2021 (:year cr)))))
+
+    (with-redefs [http/get (fn [_ _] (throw (ex-info "cr down" {})))]
+      (is (empty? (api/search-crossref "test"))))
+
+    (with-redefs [http/get (constantly {:body "@article{k, title={T}}"})]
+      (is (string/includes? (api/fetch-citation-format "10.1000/x" "application/x-bibtex") "@article")))
+    (with-redefs [http/get (fn [_ _] (throw (ex-info "doi down" {})))]
+      (is (string/includes? (api/fetch-citation-format "10.1000/x" "application/x-bibtex") "Error fetching citation: doi down")))
+
+    (let [arxiv-xml "<feed><entry><id>http://arxiv.org/abs/2401.0001</id><title>ArXiv\n Title</title><summary>Sum\n mary</summary><published>2024-01-01T00:00:00Z</published><author><name>Alice</name></author></entry></feed>"]
+      (with-redefs [http/get (constantly {:body arxiv-xml})]
+        (let [ax (first (api/search-arxiv "test"))]
+          (is (= "ArXiv  Title" (:title ax)))
+          (is (= 2024 (:year ax)))
+          (is (= ["Alice"] (:authors ax)))))
+      (is (empty? (api/parse-arxiv-xml "<broken-xml")))
+      (with-redefs [http/get (fn [_ _] (throw (ex-info "arxiv down" {})))]
+        (is (empty? (api/search-arxiv "test")))))
+
+    (with-redefs [http/get (fn [url _]
+                             (if (string/includes? url "esearch")
+                               {:body "{\"esearchresult\": {\"idlist\": [\"123\", \"999\"]}}"}
+                               {:body "{\"result\": {\"123\": {\"title\": \"PM Paper\", \"pubdate\": \"2023 Mar\", \"authors\": [{\"name\": \"Lee\"}], \"source\": \"BMJ\", \"articleids\": [{\"idtype\": \"other\", \"value\": \"x\"}, {\"idtype\": \"doi\", \"value\": \"10.1000/pm\"}]}}}"})) ]
+      (let [pm (api/search-pubmed "test")]
+        (is (= 1 (count pm)))
+        (is (= "10.1000/pm" (:doi (first pm))))))
+    (with-redefs [http/get (constantly {:body "{\"esearchresult\": {\"idlist\": []}}"})]
+      (is (empty? (api/search-pubmed "none"))))
+    (with-redefs [http/get (fn [_ _] (throw (ex-info "pm down" {})))]
+      (is (empty? (api/search-pubmed "test"))))
+
+    (with-redefs [api/env-var (constantly nil)]
+      (is (empty? (api/search-springer "test"))))
+    (with-redefs [api/env-var (constantly "sp-key")
+                  http/get (constantly {:body "{\"records\": [{\"doi\": \"10.1000/sp\", \"title\": \"SP Paper\", \"publicationDate\": \"2024-02-01\", \"creators\": [{\"creator\": \"Kim\"}], \"publicationName\": \"Nature\", \"abstract\": \"Abs\", \"openaccess\": \"true\"}]}"})]
+      (let [sp (first (api/search-springer "test"))]
+        (is (= "SP Paper" (:title sp)))
+        (is (:is-oa sp))))
+    (with-redefs [api/env-var (constantly "sp-key")
+                  http/get (fn [_ _] (throw (ex-info "sp down" {})))]
+      (is (empty? (api/search-springer "test")))))
+
+  (testing "PDF/HTML extraction edge cases and fallback text lengths"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"empty"
+                          (api/extract-pdf-text nil)))
+    (let [empty-pw-pdf (with-open [doc (PDDocument.)]
+                         (.addPage doc (PDPage.))
+                         (.protect doc (StandardProtectionPolicy. "owner" "" (AccessPermission.)))
+                         (let [out (ByteArrayOutputStream.)]
+                           (.save doc out)
+                           (.toByteArray out)))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"encrypted"
+                            (api/extract-pdf-text empty-pw-pdf))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"PDF extraction failed"
+                          (api/extract-pdf-text [1 2 3])))
+    (with-redefs [api/extract-pdf-text (fn [_] (throw (RuntimeException. "unexpected")))]
+      (is (thrown? RuntimeException (api/download-and-extract-paper "http://example.com/a.pdf"))))
+    (let [pdf-bytes (generate-test-pdf "Mock")]
+      (with-redefs [http/get (constantly {:headers {} :body (.getBytes "<html><body>No CT</body></html>" "UTF-8")})]
+        (is (= "No CT" (api/download-and-extract-paper "http://example.com/page"))))
+      (is (string? (api/extract-pdf-text pdf-bytes))))
+    (is (thrown? Exception (api/extract-html-text nil)))
+    (is (empty? (api/parse-paper-sections "")))
+    (is (= ["ABSTRACT" "METHODS"] (mapv :heading (api/parse-paper-sections "ABSTRACT\nMETHODS"))))
+    (let [long-text (str (apply str (repeat 6500 "x")) "\nend")]
+      (is (string/includes? (api/summarize-text-fallback long-text) "No clear heading patterns found."))
+      (is (string/includes? (api/summarize-text-fallback long-text) "Last 4,000 characters")))))
+
+
+(deftest tools-edge-cases-full-coverage-test
+  (testing "exception-message handles all status and exception categories"
+    (with-redefs [api/fetch-openalex-by-doi (fn [_] (throw (ex-info "Missing" {:status 404})))]
+      (is (string/includes? (-> (retrieve-full-text {:doi "10.1038/nature12373"}) :content first :text) "HTTP 404")))
+    (with-redefs [api/fetch-openalex-by-doi (fn [_] (throw (ex-info "Forbidden" {:status 403})))]
+      (is (string/includes? (-> (retrieve-full-text {:doi "10.1038/nature12373"}) :content first :text) "HTTP 403")))
+    (with-redefs [api/fetch-openalex-by-doi (fn [_] (throw (ex-info "Server Down" {:status 503})))]
+      (is (string/includes? (-> (retrieve-full-text {:doi "10.1038/nature12373"}) :content first :text) "HTTP 503")))
+    (with-redefs [api/fetch-openalex-by-doi (fn [_] (throw (UnknownHostException. "no dns")))]
+      (is (string/includes? (-> (retrieve-full-text {:doi "10.1038/nature12373"}) :content first :text) "UnknownHostException")))
+    (with-redefs [api/fetch-openalex-by-doi (fn [_] (throw (ConnectException. "refused")))]
+      (is (string/includes? (-> (retrieve-full-text {:doi "10.1038/nature12373"}) :content first :text) "ConnectException")))
+    (with-redefs [api/fetch-openalex-by-doi (fn [_] (throw (IOException. "disk err")))]
+      (is (string/includes? (-> (retrieve-full-text {:doi "10.1038/nature12373"}) :content first :text) "I/O error")))
+    (with-redefs [api/fetch-openalex-by-doi (fn [_] (throw (ex-info "PDF corrupt" {:type :pdf-corrupt})))]
+      (is (string/includes? (-> (retrieve-full-text {:doi "10.1038/nature12373"}) :content first :text) "PDF corrupt")))
+    (with-redefs [api/fetch-openalex-by-doi (fn [_] (throw (RuntimeException.)))]
+      (is (string/includes? (-> (retrieve-full-text {:doi "10.1038/nature12373"}) :content first :text) "RuntimeException"))))
+
+  (testing "Blank inputs, missing results, and tool catch blocks"
+    (is (string/includes? (-> (search-papers {:query ""}) :content first :text) "Query cannot be empty."))
+    (is (string/includes? (-> (get-citations {:doi ""}) :content first :text) "DOI cannot be empty."))
+    (is (string/includes? (-> (get-references {:doi ""}) :content first :text) "DOI cannot be empty."))
+    (is (string/includes? (-> (retrieve-full-text {:doi ""}) :content first :text) "DOI cannot be empty."))
+    (is (string/includes? (-> (compare-papers {:dois ""}) :content first :text) "Please provide at least one DOI."))
+    (is (string/includes? (-> (compare-papers {:dois ","}) :content first :text) "Please provide at least one DOI."))
+    (is (string/includes? (-> (build-literature-review {:query ""}) :content first :text) "Query cannot be empty."))
+    (is (string/includes? (-> (export-citations {:dois ""}) :content first :text) "DOIs list cannot be empty."))
+    (is (string/includes? (-> (export-citations {:dois ","}) :content first :text) "DOIs list cannot be empty."))
+    (is (= "" (extract-keywords "" 3)))
+    (is (string/includes? (-> (find-nature-papers-by-abstract {:abstract ""}) :content first :text) "Abstract cannot be empty."))
+    (is (string/includes? (-> (summarize-paper {}) :content first :text) "Either 'doi' or 'url' must be provided."))
+
+    (with-redefs [api/search-openalex (constantly [{:title "Undated"}])
+                  api/search-semantic-scholar (constantly [])
+                  api/search-arxiv (constantly [])
+                  api/search-pubmed (constantly [])
+                  api/search-crossref (constantly [])
+                  api/search-springer (constantly [])]
+      (is (string/includes? (-> (search-papers {:query "q" :year-to 2025}) :content first :text) "No results found.")))
+
+    ;; Slow future cancellation branch when another search future throws
+    (with-redefs [api/search-openalex (fn [& _] (throw (ex-info "fast-fail" {})))
+                  api/search-semantic-scholar (fn [& _] (Thread/sleep 200) [])
+                  api/search-arxiv (constantly [])
+                  api/search-pubmed (constantly [])
+                  api/search-crossref (constantly [])
+                  api/search-springer (constantly [])]
+      (is (= true (:isError (search-papers {:query "q"})))))
+
+    (with-redefs [api/fetch-openalex-citations (fn [_ _] (throw (ex-info "cit err" {})))]
+      (is (= true (:isError (get-citations {:doi "10.1038/nature12373"})))))
+    (with-redefs [api/fetch-openalex-references (constantly [])]
+      (is (string/includes? (-> (get-references {:doi "10.1038/nature12373"}) :content first :text) "No referenced papers found")))
+    (with-redefs [api/fetch-openalex-references (fn [& _] (throw (ex-info "ref err" {})))]
+      (is (= true (:isError (get-references {:doi "10.1038/nature12373"})))))
+
+    (with-redefs [api/search-openalex-author (constantly [])]
+      (is (string/includes? (-> (search-author {:query "Nobody"}) :content first :text) "No matching author found")))
+    (with-redefs [api/search-openalex-author (constantly [{:id "A1"}])
+                  api/fetch-author-works (constantly [])]
+      (is (string/includes? (-> (search-author {:query "Unknown"}) :content first :text) "No publications found")))
+    (with-redefs [api/search-openalex-author (fn [_] (throw (ex-info "auth err" {})))]
+      (is (= true (:isError (search-author {:query "Ada"})))))
+
+    (with-redefs [api/fetch-openalex-group-by (constantly {:total 0 :groups []})]
+      (is (string/includes? (-> (analyze-research-trends {:query "q"}) :content first :text) "No yearly publication data"))
+      (is (string/includes? (-> (analyze-research-trends {:query "q" :year-from 2020}) :content first :text) "(2020+)"))
+      (is (string/includes? (-> (analyze-research-trends {:query "q" :year-to 2024}) :content first :text) "(up to 2024)")))
+    (with-redefs [api/fetch-openalex-group-by (fn [& _] (throw (ex-info "trend err" {})))]
+      (is (= true (:isError (analyze-research-trends {:query "q"})))))
+
+    (with-redefs [api/fetch-semantic-scholar-recommendations (constantly [])]
+      (is (string/includes? (-> (find-similar-papers {:doi "649def34f8be52c8b66281af98ae884c09aef38b"}) :content first :text) "No similar papers found")))
+    (with-redefs [api/fetch-semantic-scholar-recommendations (fn [_] (throw (ex-info "sim err" {})))]
+      (is (= true (:isError (find-similar-papers {:doi "10.1038/nature12373"})))))
+
+    (with-redefs [api/fetch-openalex-by-doi (constantly nil)]
+      (is (string/includes? (-> (retrieve-full-text {:doi "10.1038/nature12373"}) :content first :text) "Could not find paper"))
+      (is (string/includes? (-> (compare-papers {:dois "10.1038/nature12373"}) :content first :text) "None of the provided DOIs")))
+    (with-redefs [api/fetch-openalex-by-doi (fn [_] (throw (ex-info "cmp err" {})))]
+      (is (= true (:isError (compare-papers {:dois "10.1038/nature12373"})))))
+
+    (with-redefs [api/search-openalex (constantly [{:title "Undated" :venue "V" :citation-count 1}])
+                  api/search-semantic-scholar (constantly [])]
+      (is (string/includes? (-> (build-literature-review {:query "q"}) :content first :text) "Undated")))
+    (with-redefs [api/search-openalex (fn [_] (throw (ex-info "rev err" {})))]
+      (is (= true (:isError (build-literature-review {:query "q"})))))
+
+    (with-redefs [api/fetch-citation-format (constantly "TY  - JOUR")]
+      (is (string/includes? (-> (export-citations {:dois "10.1038/nature12373" :format "ris"}) :content first :text) "TY  - JOUR")))
+    (with-redefs [api/fetch-citation-format (fn [_ _] (throw (ex-info "exp err" {})))]
+      (is (= true (:isError (export-citations {:dois "10.1038/nature12373"})))))
+
+    (with-redefs [api/search-openalex (constantly [])
+                  api/search-semantic-scholar (constantly [{:title "Other" :venue "ICML"}])]
+      (is (string/includes? (-> (find-nature-papers-by-abstract {:abstract "quantum computing algorithms"}) :content first :text) "No related papers")))
+    (with-redefs [api/search-openalex (fn [& _] (throw (ex-info "nat err" {})))]
+      (is (= true (:isError (find-nature-papers-by-abstract {:abstract "quantum"}))))))
+
+  (testing "format-paper-markdown nil title and :url fallback"
+    (let [md (format-paper-markdown {:is-oa true :url "http://fallback.org"})]
+      (is (string/includes? md "(Unknown title)"))
+      (is (string/includes? md "http://fallback.org"))))
+
+  (testing "summarize_paper sampling edge cases, LLM fallbacks, and error handling"
+    (scholarly-mcp.tools/summarize-paper-callback
+      (rt/?>assoc {} @(requiring-resolve 'plumcp.core.deps.runtime/?request-id) "non-existent-id"))
+
+    (binding [scholarly-mcp.tools/*sampling-timeout-ms* 5]
+      (with-redefs [api/fetch-openalex-by-doi (constantly nil)
+                    api/download-and-extract-paper (constantly "Paper text.")
+                    api/env-var (constantly nil)
+                    rt/has-session? (constantly true)
+                    ms/get-client-capabilities (constantly {:sampling {}})
+                    ms/send-request-to-client (constantly nil)]
+        (is (string/includes? (-> (summarize-paper {:doi "10.1038/nature12373"}) :content first :text)
+                              "Fallback Document Extraction"))))
+
+    (with-redefs [api/fetch-openalex-by-doi (constantly mock-paper)
+                  api/download-and-extract-paper (constantly "Paper text.")
+                  api/env-var (fn [k] (when (= k "OPENAI_API_KEY") "oa-k"))
+                  llm/call-openai-summary (constantly "OpenAI Fallback")
+                  rt/has-session? (constantly true)
+                  ms/get-client-capabilities (constantly {:sampling {}})
+                  ms/send-request-to-client (fn [_ _ _] (throw (ex-info "rpc err" {})))]
+      (is (= "OpenAI Fallback" (-> (summarize-paper {:doi "10.1038/nature12373"}) :content first :text))))
+
+    (with-redefs [api/fetch-openalex-by-doi (constantly mock-paper)
+                  api/download-and-extract-paper (constantly "Paper text.")
+                  api/env-var (fn [k] (when (= k "ANTHROPIC_API_KEY") "ant-k"))
+                  llm/call-anthropic-summary (constantly "Anthropic Fallback")
+                  rt/has-session? (constantly true)
+                  ms/get-client-capabilities (constantly {:sampling {}})
+                  ms/send-request-to-client (fn [_ req _]
+                                              (future
+                                                (scholarly-mcp.tools/summarize-paper-callback
+                                                  (rt/?>assoc {:content [{:type "text" :text "Coll Summary"}]}
+                                                              @(requiring-resolve 'plumcp.core.deps.runtime/?request-id)
+                                                              (:id req)))))]
+      (is (= "Coll Summary" (-> (summarize-paper {:doi "10.1038/nature12373"}) :content first :text))))
+
+    (with-redefs [api/fetch-openalex-by-doi (constantly mock-paper)
+                  api/download-and-extract-paper (constantly "Paper text.")
+                  api/env-var (fn [k] (when (= k "ANTHROPIC_API_KEY") "ant-k"))
+                  llm/call-anthropic-summary (constantly "Anthropic Fallback")
+                  rt/has-session? (constantly true)
+                  ms/get-client-capabilities (constantly {:sampling {}})
+                  ms/send-request-to-client (fn [_ req _]
+                                              (future
+                                                (scholarly-mcp.tools/summarize-paper-callback
+                                                  (rt/?>assoc {:content :unexpected}
+                                                              @(requiring-resolve 'plumcp.core.deps.runtime/?request-id)
+                                                              (:id req)))))]
+      (is (= "Anthropic Fallback" (-> (summarize-paper {:doi "10.1038/nature12373"}) :content first :text))))
+
+    (with-redefs [api/download-and-extract-paper (fn [_] (throw (ex-info "sum err" {})))]
+      (is (= true (:isError (summarize-paper {:url "http://example.com/a.pdf"}))))))
+
+  (testing "inspect_paper_sections chunking, truncation, empty sections, and error paths"
+    (let [long-para (apply str (repeat 200 "word "))
+          rich-text (str "1. EmptySection\n\n"
+                         "2. LongSection\nshort line\n" long-para "\n")]
+      (with-redefs [api/download-and-extract-paper (constantly rich-text)]
+        (is (string/includes? (-> (inspect-paper-sections {:url "http://example.com/p" :query "!!!"}) :content first :text)
+                              "No passages matched"))
+        (is (string/includes? (-> (inspect-paper-sections {:url "http://example.com/p" :query "nonexistentterm"}) :content first :text)
+                              "No passages matched"))
+        (is (string/includes? (-> (inspect-paper-sections {:url "http://example.com/p" :section "LongSection" :query "word"}) :content first :text)
+                              "Section Filter"))
+        (is (string/includes? (-> (inspect-paper-sections {:url "http://example.com/p" :section "EmptySection"}) :content first :text)
+                              "(No text in section)"))
+        (is (string/includes? (-> (inspect-paper-sections {:url "http://example.com/p" :section "LongSection" :max-chars 500}) :content first :text)
+                              "[Truncated to max-chars limit]"))
+        (is (string/includes? (-> (inspect-paper-sections {:url "http://example.com/p"}) :content first :text)
+                              "..."))))
+    (with-redefs [api/download-and-extract-paper (constantly "")]
+      (is (string/includes? (-> (inspect-paper-sections {:url "http://example.com/empty"}) :content first :text)
+                            "No structured sections detected.")))
+    (with-redefs [api/download-and-extract-paper (fn [_] (throw (ex-info "inspect err" {})))]
+      (is (= true (:isError (inspect-paper-sections {:url "http://example.com/bad"})))))))

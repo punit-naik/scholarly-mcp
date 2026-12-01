@@ -11,12 +11,9 @@
       ByteArrayInputStream
       IOException)
     (java.time
-      Instant
       LocalDate
-      OffsetDateTime
       Year
       YearMonth
-      ZoneOffset
       ZonedDateTime)
     (java.time.format
       DateTimeFormatter
@@ -153,9 +150,7 @@
   [["java.time.Year (yyyy)" #(-> (Year/parse %) .getValue)]
    ["java.time.YearMonth (yyyy-MM)" #(-> (YearMonth/parse %) .getYear)]
    ["java.time.LocalDate (ISO_LOCAL_DATE)" #(-> (LocalDate/parse % DateTimeFormatter/ISO_LOCAL_DATE) .getYear)]
-   ["java.time.OffsetDateTime (ISO_OFFSET_DATE_TIME)" #(-> (OffsetDateTime/parse % DateTimeFormatter/ISO_OFFSET_DATE_TIME) .getYear)]
    ["java.time.ZonedDateTime (ISO_ZONED_DATE_TIME)" #(-> (ZonedDateTime/parse % DateTimeFormatter/ISO_ZONED_DATE_TIME) .getYear)]
-   ["java.time.Instant" #(-> (Instant/parse %) (.atZone ZoneOffset/UTC) .getYear)]
    ["java.time.LocalDate (dd-MM-yyyy)" #(-> (LocalDate/parse % (ci-formatter "dd-MM-yyyy")) .getYear)]
    ["java.time.LocalDate (yyyy/MM/dd)" #(-> (LocalDate/parse % (ci-formatter "yyyy/MM/dd")) .getYear)]
    ["java.time.LocalDate (yyyy MMM d)" #(-> (LocalDate/parse % (ci-formatter "yyyy MMM d")) .getYear)]

@@ -749,7 +749,7 @@
 
 
 (defn- analyze-tokens
-  "Tokenize text using Lucene's StandardAnalyzer (stop words removed, lowercased)."
+  "Tokenize text using Lucene's StandardAnalyzer."
   [text]
   (if (string/blank? text)
     []
@@ -772,15 +772,13 @@
   "Extract the top keywords from a text snippet using Lucene's StandardAnalyzer."
   [text max-keywords]
   (log/info "Extracting up to" max-keywords "keywords from text snippet of size" (count text))
-  (if (string/blank? text)
-    ""
-    (->> (analyze-tokens text)
-         (filter #(> (count %) 3))
-         (frequencies)
-         (sort-by second >)
-         (map first)
-         (take max-keywords)
-         (string/join " "))))
+  (->> (analyze-tokens text)
+       (filter #(> (count %) 3))
+       (frequencies)
+       (sort-by second >)
+       (map first)
+       (take max-keywords)
+       (string/join " ")))
 
 
 ;; ==========================================
@@ -862,6 +860,11 @@
       :else nil)))
 
 
+(def ^:dynamic *sampling-timeout-ms*
+  "Timeout in milliseconds when waiting for a client sampling/createMessage callback."
+  60000)
+
+
 (defn- call-client-sampling
   "Invoke the MCP client's sampling mechanism to prompt the user's host LLM."
   [kwargs paper-text]
@@ -880,11 +883,11 @@
     (try
       (log/info "Sending sampling/createMessage request to client, ID:" req-id)
       (ms/send-request-to-client kwargs request callback-ctx)
-      ;; Wait for up to 60 seconds for the response
-      (let [result (deref p 60000 :timeout)]
+      ;; Wait for up to *sampling-timeout-ms* for the response
+      (let [result (deref p *sampling-timeout-ms* :timeout)]
         (if (= result :timeout)
           (do
-            (log/warn "Client sampling request ID:" req-id "timed out after 60 seconds")
+            (log/warn "Client sampling request ID:" req-id "timed out")
             (swap! pending-promises dissoc req-id)
             nil)
           (do
@@ -929,41 +932,37 @@
         (invalid-doi-error doi))
 
       :else
-      (let [target-url (resolve-paper-url doi url)]
-        (log/info "Resolved target URL for paper summarization:" target-url)
-        (if (string/blank? target-url)
-          (do
-            (log/warn "Could not resolve any valid URL for DOI:" doi)
-            (eg/make-call-tool-result [(eg/make-text-content (str "Could not resolve a valid URL for DOI: " doi))]))
-          (let [paper-text (api/download-and-extract-paper target-url)
-                _ (log/info "Successfully extracted paper text length:" (count paper-text))
-                summary-report (or (when (client-supports-sampling? kwargs)
-                                     (call-client-sampling kwargs paper-text))
-                                   ;; Fallback to server-side LLMs if configured, or text fallback
-                                   (let [gemini-key (api/env-var "GEMINI_API_KEY")
-                                         openai-key (api/env-var "OPENAI_API_KEY")
-                                         anthropic-key (api/env-var "ANTHROPIC_API_KEY")]
-                                     (cond
-                                       (not (string/blank? gemini-key))
-                                       (do
-                                         (log/info "Running fallback: Gemini server summary")
-                                         (llm/call-gemini-summary paper-text gemini-key))
+      (let [target-url (resolve-paper-url doi url)
+            _ (log/info "Resolved target URL for paper summarization:" target-url)
+            paper-text (api/download-and-extract-paper target-url)
+            _ (log/info "Successfully extracted paper text length:" (count paper-text))
+            summary-report (or (when (client-supports-sampling? kwargs)
+                                 (call-client-sampling kwargs paper-text))
+                               ;; Fallback to server-side LLMs if configured, or text fallback
+                               (let [gemini-key (api/env-var "GEMINI_API_KEY")
+                                     openai-key (api/env-var "OPENAI_API_KEY")
+                                     anthropic-key (api/env-var "ANTHROPIC_API_KEY")]
+                                 (cond
+                                   (not (string/blank? gemini-key))
+                                   (do
+                                     (log/info "Running fallback: Gemini server summary")
+                                     (llm/call-gemini-summary paper-text gemini-key))
 
-                                       (not (string/blank? openai-key))
-                                       (do
-                                         (log/info "Running fallback: OpenAI server summary")
-                                         (llm/call-openai-summary paper-text openai-key))
+                                   (not (string/blank? openai-key))
+                                   (do
+                                     (log/info "Running fallback: OpenAI server summary")
+                                     (llm/call-openai-summary paper-text openai-key))
 
-                                       (not (string/blank? anthropic-key))
-                                       (do
-                                         (log/info "Running fallback: Anthropic server summary")
-                                         (llm/call-anthropic-summary paper-text anthropic-key))
+                                   (not (string/blank? anthropic-key))
+                                   (do
+                                     (log/info "Running fallback: Anthropic server summary")
+                                     (llm/call-anthropic-summary paper-text anthropic-key))
 
-                                       :else
-                                       (do
-                                         (log/info "Running fallback: Local structural fallback summary")
-                                         (api/summarize-text-fallback paper-text)))))]
-            (eg/make-call-tool-result [(eg/make-text-content summary-report)])))))
+                                   :else
+                                   (do
+                                     (log/info "Running fallback: Local structural fallback summary")
+                                     (api/summarize-text-fallback paper-text)))))]
+        (eg/make-call-tool-result [(eg/make-text-content summary-report)])))
     (catch Exception e
       (log/error e "Error in summarize-paper tool")
       (es/make-text-tool-result-error (str "Error summarizing paper: " (exception-message e))))))
