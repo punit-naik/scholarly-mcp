@@ -2,7 +2,6 @@
   "LLM API integration for server-side summarization fallbacks."
   (:require
     [cheshire.core :as json]
-    [clj-http.client :as http]
     [clojure.string :as string]
     [clojure.tools.logging :as log]
     [scholarly-mcp.api :as api]))
