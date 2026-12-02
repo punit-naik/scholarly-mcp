@@ -26,9 +26,7 @@
       AccessPermission
       StandardProtectionPolicy)
     (org.apache.pdfbox.pdmodel.font
-      PDType1Font)
-    (org.jsoup
-      Jsoup)))
+      PDType1Font)))
 
 
 (deftest deduplication-test
@@ -247,6 +245,7 @@
           (is @called-sampling?)
           (is (= "Sampling Mocked Summary" text)))))))
 
+
 (deftest dedup-nil-citation-count-test
   (testing "Deduplication tolerates nil citation counts"
     (let [papers [{:title "A Great Paper" :doi "10.1234/abc" :citation-count nil}
@@ -254,6 +253,7 @@
           deduped (deduplicate-papers papers)]
       (is (= 1 (count deduped)))
       (is (= 20 (:citation-count (first deduped)))))))
+
 
 (deftest format-paper-markdown-nil-fields-test
   (testing "Missing fields do not render as the literal string 'nil'"
@@ -263,6 +263,7 @@
       (is (string/includes? md "**Venue:** Unknown"))
       (is (not (string/includes? md "**Authors:**")))
       (is (not (string/includes? md "**Citations:**"))))))
+
 
 (deftest search-papers-nil-citation-count-test
   (testing "search_papers does not crash when a source returns nil citation counts"
@@ -277,6 +278,7 @@
         (is (= false (:isError res)))
         (is (string/includes? text "SS Nil Count Paper"))
         (is (not (string/includes? text "nil")))))))
+
 
 (deftest find-similar-papers-test
   (testing "find_similar_papers returns recommended papers formatted as markdown"
@@ -295,6 +297,7 @@
           text (-> res :content first :text)]
       (is (= false (:isError res)))
       (is (string/includes? text "DOI cannot be empty.")))))
+
 
 (deftest search-papers-filters-test
   (testing "year-from filters out older papers"
@@ -562,7 +565,7 @@
                                (throw (ex-info "Too Many Requests" {:status 429 :headers {"retry-after" "3"}})))]
         (binding [api/*retry-delays-ms* [500 1000]]
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Too Many Requests"
-                                (api/http-get-with-retry "https://api.example.org/works" {})))
+                (api/http-get-with-retry "https://api.example.org/works" {})))
           (is (= 3 @attempts))
           (is (= [3000 3000] @sleeps)))))))
 
@@ -797,7 +800,7 @@
                   http/get (constantly {:status 429 :headers {:retry-after 1}})]
       (binding [api/*retry-delays-ms* [10]]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Rate limit exceeded"
-                              (api/http-get-with-retry "https://example.org" {})))))))
+              (api/http-get-with-retry "https://example.org" {})))))))
 
 
 (deftest api-clients-full-coverage-test
@@ -869,7 +872,7 @@
     (with-redefs [http/get (fn [url _]
                              (if (string/includes? url "esearch")
                                {:body "{\"esearchresult\": {\"idlist\": [\"123\", \"999\"]}}"}
-                               {:body "{\"result\": {\"123\": {\"title\": \"PM Paper\", \"pubdate\": \"2023 Mar\", \"authors\": [{\"name\": \"Lee\"}], \"source\": \"BMJ\", \"articleids\": [{\"idtype\": \"other\", \"value\": \"x\"}, {\"idtype\": \"doi\", \"value\": \"10.1000/pm\"}]}}}"})) ]
+                               {:body "{\"result\": {\"123\": {\"title\": \"PM Paper\", \"pubdate\": \"2023 Mar\", \"authors\": [{\"name\": \"Lee\"}], \"source\": \"BMJ\", \"articleids\": [{\"idtype\": \"other\", \"value\": \"x\"}, {\"idtype\": \"doi\", \"value\": \"10.1000/pm\"}]}}}"}))]
       (let [pm (api/search-pubmed "test")]
         (is (= 1 (count pm)))
         (is (= "10.1000/pm" (:doi (first pm))))))
@@ -891,7 +894,7 @@
 
   (testing "PDF/HTML extraction edge cases and fallback text lengths"
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"empty"
-                          (api/extract-pdf-text nil)))
+          (api/extract-pdf-text nil)))
     (let [empty-pw-pdf (with-open [doc (PDDocument.)]
                          (.addPage doc (PDPage.))
                          (.protect doc (StandardProtectionPolicy. "owner" "" (AccessPermission.)))
@@ -899,9 +902,9 @@
                            (.save doc out)
                            (.toByteArray out)))]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"encrypted"
-                            (api/extract-pdf-text empty-pw-pdf))))
+            (api/extract-pdf-text empty-pw-pdf))))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"PDF extraction failed"
-                          (api/extract-pdf-text [1 2 3])))
+          (api/extract-pdf-text [1 2 3])))
     (with-redefs [api/extract-pdf-text (fn [_] (throw (RuntimeException. "unexpected")))]
       (is (thrown? RuntimeException (api/download-and-extract-paper "http://example.com/a.pdf"))))
     (let [pdf-bytes (generate-test-pdf "Mock")]

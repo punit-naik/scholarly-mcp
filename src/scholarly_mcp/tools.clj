@@ -3,8 +3,8 @@
   (:require
     [clojure.string :as string]
     [clojure.tools.logging :as log]
-    [plumcp.core.api.entity-support :as es]
     [plumcp.core.api.entity-gen :as eg]
+    [plumcp.core.api.entity-support :as es]
     [plumcp.core.api.mcp-runtime :as mr]
     [plumcp.core.api.mcp-server :as ms]
     [plumcp.core.deps.runtime :as rt]
@@ -204,8 +204,9 @@
                          sot-fields)
           cite-candidates (filter #(some? (:citation-count %)) matches)
           best-cite (when (seq cite-candidates)
-                      (first (sort-by (fn [p] [(- (long (:citation-count p)))
-                                               (source-rank :citation-count (:source p))])
+                      (first (sort-by (fn [p]
+                                        [(- (long (:citation-count p)))
+                                         (source-rank :citation-count (:source p))])
                                       cite-candidates)))]
       (cond-> (:paper chosen)
         best-cite (assoc :citation-count (:citation-count best-cite))
@@ -254,10 +255,10 @@
 (defn ^{:mcp-name "search_papers" :mcp-type :tool} search-papers
   "Search papers by topic across multiple academic indexes (OpenAlex, Semantic Scholar, arXiv, PubMed)."
   [{:keys [^{:doc "Search query / topic" :type "string"} query
-          ^{:doc "Only include papers published in this year or later (e.g. 2023)" :type "integer"} year-from
-          ^{:doc "Only include papers published in this year or earlier (e.g. 2024)" :type "integer"} year-to
-          ^{:doc "If true, only return open-access papers" :type "boolean"} oa-only
-          ^{:doc "Maximum number of results to return (default 15)" :type "integer"} limit]}]
+           ^{:doc "Only include papers published in this year or later (e.g. 2023)" :type "integer"} year-from
+           ^{:doc "Only include papers published in this year or earlier (e.g. 2024)" :type "integer"} year-to
+           ^{:doc "If true, only return open-access papers" :type "boolean"} oa-only
+           ^{:doc "Maximum number of results to return (default 15)" :type "integer"} limit]}]
   (try
     (log/info "Calling search_papers tool for query:" query)
     (if (string/blank? query)
