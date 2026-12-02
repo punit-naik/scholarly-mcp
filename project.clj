@@ -15,5 +15,4 @@
   :main scholarly-mcp.core
   :uberjar-name "scholarly-mcp.jar"
   :profiles {:uberjar {:aot :all}
-             :dev {:plugins [[lein-cloverage "1.1.2"]]}
              :test {:jvm-opts ["-Dorg.slf4j.simpleLogger.log.scholarly-mcp=debug"]}})
